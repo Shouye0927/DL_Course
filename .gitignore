@@ -1,0 +1,37 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Datasets (re-download via download_data.py)
+mc_depth_raw/
+mc_depth_extracted/
+# 如果之後下載第二個資料集 minecraft-vanilla-frames 也可先加進來
+mc_vanilla_frames*/
+data/
+
+# Model checkpoints & large binaries
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.tar.gz
+*.zip
+
+# Intermediate training outputs (保留關鍵結果圖與 json，忽略過程圖)
+outputs/
+# 若想把整個 outputs 都忽略，可把上一行換成 outputs/
+
+# Logs, secrets, OS & IDE files
+*.log
+.env
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
