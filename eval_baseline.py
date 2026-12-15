@@ -12,28 +12,7 @@ from torch.utils.data import DataLoader
 from test_loader import build_pairs, MinecraftDepthDataset
 from train_baseline import set_seed, compute_metrics
 from depth_masks import sky_mask, valid_mask
-
-
-def build_midas_small_1ch():
-    """Rebuild the 1-channel MiDaS_small architecture matching train_baseline.py."""
-    model = torch.hub.load(
-        "intel-isl/MiDaS",
-        "MiDaS_small",
-        pretrained=False,
-        trust_repo=True,
-    )
-    if hasattr(model, "scratch") and hasattr(model.scratch, "output_conv"):
-        last_conv = model.scratch.output_conv[-1]
-        if isinstance(last_conv, nn.Conv2d):
-            model.scratch.output_conv[-1] = nn.Conv2d(
-                in_channels=last_conv.in_channels,
-                out_channels=1,
-                kernel_size=last_conv.kernel_size,
-                stride=last_conv.stride,
-                padding=last_conv.padding,
-                bias=last_conv.bias is not None,
-            )
-    return model
+from midas_model import load_checkpoint
 
 
 def save_error_visualization(rgb_b, gt_b, pred_b, out_path="outputs/eval_baseline_error.png", n=4):
@@ -176,9 +155,8 @@ def main():
     val_ds = MinecraftDepthDataset(val_pairs, img_size=(256, 256))
     val_loader = DataLoader(val_ds, batch_size=8, shuffle=False, num_workers=0)
 
-    model = build_midas_small_1ch()
-    state_dict = torch.load(ckpt_path, map_location=device, weights_only=True)
-    model.load_state_dict(state_dict)
+    model, head = load_checkpoint(ckpt_path, map_location=device)
+    print(f"Head: {head}")
     model.to(device)
     model.eval()
 
@@ -240,6 +218,7 @@ def main():
 
     summary = {
         "checkpoint": ckpt_path,
+        "head": head,
         "val_images": len(val_pairs),
         "img_size": [256, 256],
         "sky_pixel_fraction": sky_frac,

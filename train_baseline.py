@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 
 from test_loader import build_pairs, MinecraftDepthDataset
 from depth_masks import valid_mask
+from midas_model import HEADS, build_midas_small, save_checkpoint
 
 
 def set_seed(seed=42):
@@ -71,6 +72,8 @@ def parse_args():
     ap = argparse.ArgumentParser(description="MiDaS-Small deterministic baseline")
     ap.add_argument("--no-sky-mask", action="store_true",
                     help="訓練 loss 不排除天空（舊版行為），輸出檔名不加 _skymask")
+    ap.add_argument("--head", choices=HEADS, default="metric",
+                    help="metric：重新初始化輸出層、移除 ReLU（預設）；legacy：舊版原樣 MiDaS 頭")
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--subset", type=int, default=2000, help="使用的影像對數量（train/val 8:2）")
     ap.add_argument("--out-dir", default="outputs")
@@ -80,13 +83,13 @@ def parse_args():
 def main():
     args = parse_args()
     use_sky_mask = not args.no_sky_mask
-    suffix = "_skymask" if use_sky_mask else ""
+    suffix = ("_skymask" if use_sky_mask else "") + ("_metrichead" if args.head == "metric" else "")
     out_dir = args.out_dir
 
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
-    print(f"Sky mask in training loss: {use_sky_mask}")
+    print(f"Sky mask in training loss: {use_sky_mask} | Head: {args.head}")
 
     pairs = build_pairs()
     random.shuffle(pairs)
@@ -102,23 +105,21 @@ def main():
     train_loader = DataLoader(train_ds, batch_size=8, shuffle=True, num_workers=0)
     val_loader = DataLoader(val_ds, batch_size=8, shuffle=False, num_workers=0)
 
-    # 載入 MiDaS_small 並調整輸出為 1 通道正深度預測
-    model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", pretrained=True)
-    # 將最後一層卷積替換為輸出 1 通道
-    if hasattr(model, "scratch") and hasattr(model.scratch, "output_conv"):
-        last_conv = model.scratch.output_conv[-1]
-        if isinstance(last_conv, nn.Conv2d):
-            model.scratch.output_conv[-1] = nn.Conv2d(
-                in_channels=last_conv.in_channels,
-                out_channels=1,
-                kernel_size=last_conv.kernel_size,
-                stride=last_conv.stride,
-                padding=last_conv.padding,
-                bias=last_conv.bias is not None,
-            )
-
+    # 載入 MiDaS_small；metric 頭會重新初始化最後一層並移除結尾 ReLU（見 midas_model.py）
+    model = build_midas_small(head=args.head, pretrained=True)
     model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
+
+    if args.head == "metric":
+        # 新初始化的輸出層用較大的學習率，其餘預訓練權重維持 1e-4
+        head_params = list(model.scratch.output_conv.parameters())
+        head_ids = {id(p) for p in head_params}
+        base_params = [p for p in model.parameters() if id(p) not in head_ids]
+        optimizer = torch.optim.AdamW(
+            [{"params": base_params, "lr": 1e-4}, {"params": head_params, "lr": 1e-3}],
+            weight_decay=1e-4,
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
 
     epochs = args.epochs
     train_losses, val_losses = [], []
@@ -203,7 +204,7 @@ def main():
     plt.plot(range(1, epochs + 1), val_losses, marker="s", label="Val L1 Loss (non-sky)")
     plt.xlabel("Epoch")
     plt.ylabel("Loss")
-    plt.title(f"MiDaS-Small Deterministic Baseline (sky mask: {use_sky_mask})")
+    plt.title(f"MiDaS-Small Baseline (sky mask: {use_sky_mask}, head: {args.head})")
     plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -211,7 +212,7 @@ def main():
     ckpt_path = os.path.join(out_dir, f"midas_small_baseline{suffix}.pt")
     plt.savefig(curve_path, dpi=150)
     plt.close()
-    torch.save(model.state_dict(), ckpt_path)
+    save_checkpoint(model, ckpt_path, args.head)
     print(f"Saved {curve_path} and {ckpt_path}")
 
 

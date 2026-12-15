@@ -18,6 +18,7 @@
 ├── check_extract.py      # 檢查解壓後的檔案數量與路徑格式
 ├── test_loader.py        # Dataset / DataLoader 定義與單批次讀取測試
 ├── depth_masks.py        # 有效深度 / Sky mask 定義（天空 GT 深度固定為 90.5625）
+├── midas_model.py        # MiDaS-Small 建構（metric / legacy 輸出頭）與 checkpoint 存讀
 ├── train_baseline.py     # MiDaS-Small 確定性 Baseline 訓練腳本
 ├── eval_baseline.py      # 載入 baseline checkpoint 計算量化指標與誤差圖
 ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本，請先看第 2 節安裝說明）
@@ -109,20 +110,21 @@ python train_baseline.py
 ```
 - 首次執行時，`torch.hub` 會詢問是否信任 `intel-isl/MiDaS` 倉庫，輸入 `y` 並按 Enter 即可繼續下載骨幹程式碼與預訓練權重 `midas_v21_small_256.pt`。
 - **Sky mask**：資料集的天空深度固定編碼為 `90.5625`（約占有效像素 9%，且在 `< 100` 範圍內）。預設訓練 loss 會排除天空；加上 `--no-sky-mask` 可還原舊行為。驗證指標一律排除天空。
+- **輸出頭 `--head`**：預設 `metric`，將最後一層 `Conv2d(32→1)` 重新初始化（初始預測約 5）並移除結尾 ReLU，直接回歸公制深度；新輸出層學習率 `1e-3`，其餘 `1e-4`。`--head legacy` 為舊版原樣的 MiDaS disparity 頭（舊程式的換頭因 `output_conv[-1]` 是 `Identity` 而從未生效）。
 - 其他參數：`--epochs`（預設 5）、`--subset`（預設 2000）、`--out-dir`（預設 `outputs`）。
-- 訓練完成後會在 `outputs/` 產生（`--no-sky-mask` 時檔名不含 `_skymask`）：
-  - `outputs/midas_small_baseline_skymask.pt`（模型權重）
-  - `outputs/loss_curve_skymask.png`（訓練／驗證 Loss 曲線）
-  - `outputs/vis_skymask_ep1.png` ～ `outputs/vis_skymask_ep5.png`（各 Epoch 預測深度對照圖）
+- 訓練完成後會在 `outputs/` 產生（檔名後綴：sky mask 加 `_skymask`、metric 頭加 `_metrichead`；兩者皆關閉即為舊檔名）：
+  - `outputs/midas_small_baseline_skymask_metrichead.pt`（模型權重，內含頭的類型，eval 會自動辨識）
+  - `outputs/loss_curve_skymask_metrichead.png`（訓練／驗證 Loss 曲線）
+  - `outputs/vis_skymask_metrichead_ep1.png` ～ `_ep5.png`（各 Epoch 預測深度對照圖）
 
 ### Step 4：評估驗證集指標與誤差圖
 載入 checkpoint，在相同的 400 筆驗證集上計算整體與分距離區間指標：
 
 ```bash
-python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask.pt
-# 舊版 baseline：python eval_baseline.py（預設 --ckpt outputs/midas_small_baseline.pt）
+python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask_metrichead.pt
+# 舊版 baseline：python eval_baseline.py（預設 --ckpt outputs/midas_small_baseline.pt，舊格式視為 legacy 頭）
 ```
-輸出檔案（`<tag>` 為 checkpoint 檔名去掉 `midas_small_`，例如 `baseline_skymask`）：
+輸出檔案（`<tag>` 為 checkpoint 檔名去掉 `midas_small_`，例如 `baseline_skymask_metrichead`）：
 - `outputs/eval_<tag>_metrics.json`：主要指標 `global_pixel_metrics_non_sky`（排除天空），另附舊定義 `global_pixel_metrics_with_sky_legacy` 與 `sky_only_metrics` 供對照
 - `outputs/eval_<tag>_error.png`（RGB / GT Depth / Pred Depth / Abs Error 視覺化，天空留白）
 
