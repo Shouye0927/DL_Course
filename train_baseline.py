@@ -1,3 +1,4 @@
+import argparse
 import os
 import random
 import numpy as np
@@ -5,9 +6,10 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
 from test_loader import build_pairs, MinecraftDepthDataset
+from depth_masks import valid_mask
 
 
 def set_seed(seed=42):
@@ -17,9 +19,11 @@ def set_seed(seed=42):
     torch.cuda.manual_seed_all(seed)
 
 
-def compute_metrics(pred, target, max_depth=100.0):
-    # pred, target: [B, 1, H, W]
-    valid = (target > 1e-3) & (target < max_depth) & torch.isfinite(target) & torch.isfinite(pred)
+def compute_metrics(pred, target, max_depth=100.0, valid=None):
+    # pred, target: [B, 1, H, W]；valid 為 None 時沿用舊定義（含天空）
+    if valid is None:
+        valid = (target > 1e-3) & (target < max_depth) & torch.isfinite(target)
+    valid = valid & torch.isfinite(pred)
     p = pred[valid]
     t = target[valid]
     if p.numel() == 0:
@@ -63,14 +67,30 @@ def save_qualitative_grid(rgb_b, gt_b, pred_b, out_path="outputs/baseline_vis.pn
     plt.close(fig)
 
 
+def parse_args():
+    ap = argparse.ArgumentParser(description="MiDaS-Small deterministic baseline")
+    ap.add_argument("--no-sky-mask", action="store_true",
+                    help="訓練 loss 不排除天空（舊版行為），輸出檔名不加 _skymask")
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--subset", type=int, default=2000, help="使用的影像對數量（train/val 8:2）")
+    ap.add_argument("--out-dir", default="outputs")
+    return ap.parse_args()
+
+
 def main():
+    args = parse_args()
+    use_sky_mask = not args.no_sky_mask
+    suffix = "_skymask" if use_sky_mask else ""
+    out_dir = args.out_dir
+
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("Using device:", device)
+    print(f"Sky mask in training loss: {use_sky_mask}")
 
     pairs = build_pairs()
     random.shuffle(pairs)
-    subset_pairs = pairs[:2000]  # 先用 2000 筆快速跑通，確認正常後可改為 pairs
+    subset_pairs = pairs[:args.subset]  # 預設 2000 筆快速跑通，確認正常後可改為全量
     split_idx = int(0.8 * len(subset_pairs))
     train_pairs = subset_pairs[:split_idx]
     val_pairs = subset_pairs[split_idx:]
@@ -100,17 +120,20 @@ def main():
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
 
-    epochs = 5
+    epochs = args.epochs
     train_losses, val_losses = [], []
-    os.makedirs("outputs", exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
 
     for ep in range(1, epochs + 1):
         model.train()
         tr_loss_sum = 0.0
+        n_tr = 0
         for batch in train_loader:
             rgb = batch["rgb"].to(device)
             depth = batch["depth"].to(device)
-            valid = (depth > 1e-3) & (depth < 100.0) & torch.isfinite(depth)
+            valid = valid_mask(depth, exclude_sky=use_sky_mask)
+            if not valid.any():
+                continue
 
             optimizer.zero_grad()
             pred = model(rgb)
@@ -124,12 +147,14 @@ def main():
             loss.backward()
             optimizer.step()
             tr_loss_sum += loss.item()
+            n_tr += 1
 
-        tr_loss = tr_loss_sum / max(len(train_loader), 1)
+        tr_loss = tr_loss_sum / max(n_tr, 1)
         train_losses.append(tr_loss)
 
         model.eval()
         va_loss_sum = 0.0
+        n_va = 0
         metrics_acc = {"rmse": 0.0, "abs_rel": 0.0, "delta1": 0.0}
         last_vis = None
 
@@ -137,7 +162,10 @@ def main():
             for batch in val_loader:
                 rgb = batch["rgb"].to(device)
                 depth = batch["depth"].to(device)
-                valid = (depth > 1e-3) & (depth < 100.0) & torch.isfinite(depth)
+                # 驗證一律排除天空，兩種訓練設定才能公平比較
+                valid = valid_mask(depth, exclude_sky=True)
+                if not valid.any():
+                    continue
 
                 pred = model(rgb)
                 if pred.ndim == 3:
@@ -147,40 +175,44 @@ def main():
 
                 v_loss = F.l1_loss(pred_depth[valid], depth[valid])
                 va_loss_sum += v_loss.item()
+                n_va += 1
 
-                m = compute_metrics(pred_depth, depth)
+                m = compute_metrics(pred_depth, depth, valid=valid)
                 for k in metrics_acc:
                     metrics_acc[k] += m[k]
 
                 if last_vis is None:
                     last_vis = (rgb, depth, pred_depth)
 
-        va_loss = va_loss_sum / max(len(val_loader), 1)
+        va_loss = va_loss_sum / max(n_va, 1)
         val_losses.append(va_loss)
-        n_val = max(len(val_loader), 1)
+        n_val = max(n_va, 1)
         print(
-            f"Epoch {ep}/{epochs} | Train Loss: {tr_loss:.4f} | Val L1: {va_loss:.4f} | "
+            f"Epoch {ep}/{epochs} | Train Loss: {tr_loss:.4f} | Val L1 (non-sky): {va_loss:.4f} | "
             f"RMSE: {metrics_acc['rmse']/n_val:.3f} | AbsRel: {metrics_acc['abs_rel']/n_val:.3f} | "
             f"delta<1.25: {metrics_acc['delta1']/n_val:.3f}"
         )
 
         if last_vis is not None:
-            save_qualitative_grid(last_vis[0], last_vis[1], last_vis[2], f"outputs/vis_ep{ep}.png")
+            save_qualitative_grid(last_vis[0], last_vis[1], last_vis[2],
+                                  os.path.join(out_dir, f"vis{suffix}_ep{ep}.png"))
 
     # 畫 Loss 曲線
     plt.figure(figsize=(7, 4))
     plt.plot(range(1, epochs + 1), train_losses, marker="o", label="Train Loss")
-    plt.plot(range(1, epochs + 1), val_losses, marker="s", label="Val L1 Loss")
+    plt.plot(range(1, epochs + 1), val_losses, marker="s", label="Val L1 Loss (non-sky)")
     plt.xlabel("Epoch")
     plt.ylabel("Loss")
-    plt.title("MiDaS-Small Deterministic Baseline")
+    plt.title(f"MiDaS-Small Deterministic Baseline (sky mask: {use_sky_mask})")
     plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig("outputs/loss_curve.png", dpi=150)
+    curve_path = os.path.join(out_dir, f"loss_curve{suffix}.png")
+    ckpt_path = os.path.join(out_dir, f"midas_small_baseline{suffix}.pt")
+    plt.savefig(curve_path, dpi=150)
     plt.close()
-    torch.save(model.state_dict(), "outputs/midas_small_baseline.pt")
-    print("Saved outputs/loss_curve.png and outputs/midas_small_baseline.pt")
+    torch.save(model.state_dict(), ckpt_path)
+    print(f"Saved {curve_path} and {ckpt_path}")
 
 
 if __name__ == "__main__":

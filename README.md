@@ -17,6 +17,7 @@
 ├── download_data.py      # 從 Hugging Face 下載並解壓 Minecraft-Depth-Images
 ├── check_extract.py      # 檢查解壓後的檔案數量與路徑格式
 ├── test_loader.py        # Dataset / DataLoader 定義與單批次讀取測試
+├── depth_masks.py        # 有效深度 / Sky mask 定義（天空 GT 深度固定為 90.5625）
 ├── train_baseline.py     # MiDaS-Small 確定性 Baseline 訓練腳本
 ├── eval_baseline.py      # 載入 baseline checkpoint 計算量化指標與誤差圖
 ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本，請先看第 2 節安裝說明）
@@ -107,36 +108,41 @@ python test_loader.py
 python train_baseline.py
 ```
 - 首次執行時，`torch.hub` 會詢問是否信任 `intel-isl/MiDaS` 倉庫，輸入 `y` 並按 Enter 即可繼續下載骨幹程式碼與預訓練權重 `midas_v21_small_256.pt`。
-- 訓練完成後會在 `outputs/` 產生：
-  - `outputs/midas_small_baseline.pt`（模型權重）
-  - `outputs/loss_curve.png`（訓練／驗證 Loss 曲線）
-  - `outputs/vis_ep1.png` ～ `outputs/vis_ep5.png`（各 Epoch 預測深度對照圖）
+- **Sky mask**：資料集的天空深度固定編碼為 `90.5625`（約占有效像素 9%，且在 `< 100` 範圍內）。預設訓練 loss 會排除天空；加上 `--no-sky-mask` 可還原舊行為。驗證指標一律排除天空。
+- 其他參數：`--epochs`（預設 5）、`--subset`（預設 2000）、`--out-dir`（預設 `outputs`）。
+- 訓練完成後會在 `outputs/` 產生（`--no-sky-mask` 時檔名不含 `_skymask`）：
+  - `outputs/midas_small_baseline_skymask.pt`（模型權重）
+  - `outputs/loss_curve_skymask.png`（訓練／驗證 Loss 曲線）
+  - `outputs/vis_skymask_ep1.png` ～ `outputs/vis_skymask_ep5.png`（各 Epoch 預測深度對照圖）
 
 ### Step 4：評估驗證集指標與誤差圖
-載入訓練好的 `outputs/midas_small_baseline.pt`，在相同的 400 筆驗證集上計算整體與分距離區間指標：
+載入 checkpoint，在相同的 400 筆驗證集上計算整體與分距離區間指標：
 
 ```bash
-python eval_baseline.py
+python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask.pt
+# 舊版 baseline：python eval_baseline.py（預設 --ckpt outputs/midas_small_baseline.pt）
 ```
-輸出檔案：
-- `outputs/eval_baseline_metrics.json`（完整量化指標）
-- `outputs/eval_baseline_error.png`（RGB / GT Depth / Pred Depth / Abs Error 視覺化）
+輸出檔案（`<tag>` 為 checkpoint 檔名去掉 `midas_small_`，例如 `baseline_skymask`）：
+- `outputs/eval_<tag>_metrics.json`：主要指標 `global_pixel_metrics_non_sky`（排除天空），另附舊定義 `global_pixel_metrics_with_sky_legacy` 與 `sky_only_metrics` 供對照
+- `outputs/eval_<tag>_error.png`（RGB / GT Depth / Pred Depth / Abs Error 視覺化，天空留白）
 
 ---
 
 ## 4. 目前 Baseline 參考基準（Epoch 5）
 
-於 400 張驗證圖（`256x256`、26.05M 有效像素 `1e-3 < d < 100.0`）上的參考結果：
-
-- **Batch 平均指標**：`Val L1 = 4.4085` | `RMSE = 9.411` | `AbsRel = 0.860` | `delta<1.25 = 0.338`
-- **全像素加權指標（Overall & 分距）**：
+舊版 baseline（訓練時未排除天空）於 400 張驗證圖（`256x256`）上的全像素加權指標。**主要以排除天空的數字為準**；含天空的舊定義會因天空預測容易（固定 90.56）而高估遠距離表現：
 
 | 深度區間 | 有效像素 | MAE ↓ | RMSE ↓ | AbsRel ↓ | $\delta < 1.25$ ↑ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Overall (`0–100`) | 26.05M | 4.408 | 9.708 | 0.857 | 0.339 |
-| Near (`0–10`) | 18.38M | 1.945 | 4.602 | 1.085 | 0.281 |
-| Mid (`10–40`) | 4.48M | 7.866 | 10.737 | 0.401 | 0.308 |
-| Far (`40–100`) | 3.19M | 13.749 | 22.047 | 0.186 | 0.712 |
+| **Overall（排除天空）** | 23.70M | 3.748 | 7.885 | 0.926 | 0.289 |
+| Near (`0–10`) | 18.38M | 1.943 | 4.585 | 1.080 | 0.283 |
+| Mid (`10–40`) | 4.48M | 7.916 | 10.756 | 0.402 | 0.299 |
+| Far（`40–100`，排除天空） | 0.84M | 20.934 | 25.975 | 0.361 | 0.349 |
+| *Overall（含天空，舊定義）* | 26.05M | 4.427 | 9.740 | 0.854 | 0.338 |
+| *Far（含天空，舊定義）* | 3.19M | 13.842 | 22.169 | 0.187 | 0.708 |
+| *Sky only* | 2.34M | 11.291 | 20.629 | 0.125 | 0.837 |
+
+> 註：排除天空後，模型在天空像素上的輸出不受約束；推論時沒有 GT 可遮罩，下游 Occupancy Grid 需另行處理（例如以不確定度過濾或額外的 sky 預測），此點列為已知限制。
 
 ---
 
@@ -148,7 +154,7 @@ python eval_baseline.py
 - **開發新實驗建議**：請保留 `train_baseline.py` 與 `eval_baseline.py` 可正常執行，新的架構（如 NIG 訓練腳本）建議另外開新檔（例如 `train_evidential.py`）或在新 branch 上開發。
 
 ### 待實作項目（對齊 Proposal）
-1. **Baseline 強化**：擴大至全量 12,000 筆切分（train / val / test）、補上 ImageNet 輸入標準化與 Sky mask。
+1. **Baseline 強化**：擴大至全量 12,000 筆切分（train / val / test）、補上 ImageNet 輸入標準化（Sky mask 已完成）。
 2. **不確定性量化**：將輸出頭改為 NIG 4 參數 $(\gamma, \nu, \alpha, \beta)$ 並實作 Evidential Loss，同時加入 MC Dropout 作為對照組。
 3. **紋理與語意分析**：整合 `stemjara/minecraft-vanilla-frames` 與 Texture-aware regularization。
 4. **下游導航建圖**：實作不確定度加權（$e^{-\sigma^2/\tau}$）的 2D 局部佔用網格（Occupancy Grid）與定量／定性比較。
