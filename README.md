@@ -18,9 +18,12 @@
 ├── check_extract.py      # 檢查解壓後的檔案數量與路徑格式
 ├── test_loader.py        # Dataset / DataLoader 定義與單批次讀取測試
 ├── depth_masks.py        # 有效深度 / Sky mask 定義（天空 GT 深度固定為 90.5625）
-├── midas_model.py        # MiDaS-Small 建構（metric / legacy 輸出頭）與 checkpoint 存讀
+├── midas_model.py        # MiDaS-Small 建構（metric / legacy / nig 輸出頭）與 checkpoint 存讀
 ├── train_baseline.py     # MiDaS-Small 確定性 Baseline 訓練腳本
 ├── eval_baseline.py      # 載入 baseline checkpoint 計算量化指標與誤差圖
+├── evidential.py         # NIG 參數轉換、Evidential loss、aleatoric / epistemic 不確定度
+├── train_evidential.py   # MiDaS-Small + NIG 頭的 Evidential 訓練腳本
+├── eval_evidential.py    # NIG checkpoint 的深度指標與不確定度品質（NLL、AUSE、Spearman、Sky AUROC）
 ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本，請先看第 2 節安裝說明）
 └── .gitignore
 ```
@@ -128,6 +131,20 @@ python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask_metrichead.p
 - `outputs/eval_<tag>_metrics.json`：主要指標 `global_pixel_metrics_non_sky`（排除天空），另附舊定義 `global_pixel_metrics_with_sky_legacy` 與 `sky_only_metrics` 供對照
 - `outputs/eval_<tag>_error.png`（RGB / GT Depth / Pred Depth / Abs Error 視覺化，天空留白）
 
+### Step 5：訓練與評估 NIG（Evidential）模型
+輸出頭改為 4 通道 NIG 參數 $(\gamma, \nu, \alpha, \beta)$，預測深度取 $\gamma$；資料切分、sky mask 與學習率與 Step 3 的 metric 頭一致，指標可直接比較。
+
+```bash
+python train_evidential.py                  # 輸出 outputs/midas_small_nig_skymask.pt
+python eval_evidential.py                   # 預設 --ckpt outputs/midas_small_nig_skymask.pt
+```
+- Loss = NIG NLL + `--lam`（預設 0.01）× evidence regularizer + `--l1`（預設 1.0）× L1(γ, depth)。純 NLL 對 γ 的梯度會被預測變異數縮小；小規模比較（400 張、3 epochs）中加上 L1 的深度與不確定度排序皆較好，`--l1 0` 可還原純 Evidential loss。
+- 不確定度：aleatoric $= \beta/(\alpha-1)$、epistemic $= \beta/(\nu(\alpha-1))$（變異數，單位為深度平方）。
+- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json`、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.png`（RGB / GT / Pred / Error / Aleatoric / Epistemic）。
+  - **AUSE** 越小越好；**AURG** > 0 代表依不確定度剔除像素優於隨機剔除。
+  - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無法區分），用於評估不確定度能否在推論時取代 sky mask。
+- 已知限制：目前預測的不確定度絕對值明顯偏大（排序有意義但未校準），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做校準。
+
 ---
 
 ## 4. 目前 Baseline 參考基準（Epoch 5）
@@ -157,6 +174,6 @@ python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask_metrichead.p
 
 ### 待實作項目（對齊 Proposal）
 1. **Baseline 強化**：擴大至全量 12,000 筆切分（train / val / test）、補上 ImageNet 輸入標準化（Sky mask 已完成）。
-2. **不確定性量化**：將輸出頭改為 NIG 4 參數 $(\gamma, \nu, \alpha, \beta)$ 並實作 Evidential Loss，同時加入 MC Dropout 作為對照組。
+2. **不確定性量化**：NIG 4 參數頭與 Evidential Loss 已完成（`nig` branch）；待辦：MC Dropout 對照組、不確定度校準。
 3. **紋理與語意分析**：整合 `stemjara/minecraft-vanilla-frames` 與 Texture-aware regularization。
 4. **下游導航建圖**：實作不確定度加權（$e^{-\sigma^2/\tau}$）的 2D 局部佔用網格（Occupancy Grid）與定量／定性比較。
