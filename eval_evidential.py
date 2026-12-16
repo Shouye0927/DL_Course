@@ -6,6 +6,9 @@
   「依真實誤差排序」的 oracle。AUSE 越小越好；AURG = 隨機移除與之的面積差，> 0 代表不確定度有用。
 - Spearman：不確定度與絕對誤差的等級相關。
 - Sky：天空像素的不確定度是否高於非天空（AUROC，0.5 = 無法區分）。
+
+不確定度種類：aleatoric、epistemic、total（兩者相加，皆為變異數）與 relative = sqrt(total) / gamma。
+絕對不確定度隨距離變大，依它剔除會先移除 AbsRel 本來就低的遠處像素；評估 AbsRel 時 relative 較公平。
 """
 import argparse
 import json
@@ -13,6 +16,7 @@ import os
 import random
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 import torch
 from torch.utils.data import DataLoader
 
@@ -23,7 +27,7 @@ from midas_model import load_checkpoint
 from evidential import forward_nig, nig_nll, uncertainties
 from eval_baseline import new_acc, accumulate, compute_global_stats, print_group
 
-UNC_KINDS = ("aleatoric", "epistemic", "total")
+UNC_KINDS = ("aleatoric", "epistemic", "total", "relative")
 FRACTIONS = np.linspace(0.0, 0.99, 100)
 
 
@@ -61,6 +65,7 @@ def sparsification(order_key, sq_err, rel_err):
 
 
 def save_uncertainty_visualization(rgb_b, gt_b, pred_b, alea_b, epi_b, out_path, n=4):
+    """不確定度用 log 色階：數值跨好幾個數量級（天空、邊緣極大），線性色階會被極端值壓扁。"""
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     n = min(n, rgb_b.size(0))
     fig, axes = plt.subplots(n, 6, figsize=(21, 3.2 * n))
@@ -75,16 +80,21 @@ def save_uncertainty_visualization(rgb_b, gt_b, pred_b, alea_b, epi_b, out_path,
         alea_std = np.sqrt(alea_b[i, 0].numpy())
         epi_std = np.sqrt(epi_b[i, 0].numpy())
         vmax = max(float(np.percentile(gt, 99)), 1.0)
+
+        def log_norm(x):
+            lo = max(float(np.percentile(x, 1)), 1e-3)
+            return LogNorm(vmin=lo, vmax=max(float(x.max()), lo * 10))
+
         panels = [
-            (np.clip(rgb_b[i].permute(1, 2, 0).numpy(), 0, 1), "RGB", None, None),
-            (gt, "GT Depth", "inferno", vmax),
-            (pred, "Pred Depth (gamma)", "inferno", vmax),
-            (err, "Abs Error (sky masked)", "magma", None),
-            (alea_std, "Aleatoric std", "viridis", float(np.percentile(alea_std, 99))),
-            (epi_std, "Epistemic std", "viridis", float(np.percentile(epi_std, 99))),
+            (np.clip(rgb_b[i].permute(1, 2, 0).numpy(), 0, 1), "RGB", None, {}),
+            (gt, "GT Depth", "inferno", {"vmin": 0, "vmax": vmax}),
+            (pred, "Pred Depth (gamma)", "inferno", {"vmin": 0, "vmax": vmax}),
+            (err, "Abs Error (sky masked)", "magma", {}),
+            (alea_std, "Aleatoric std (log)", "viridis", {"norm": log_norm(alea_std)}),
+            (epi_std, "Epistemic std (log)", "viridis", {"norm": log_norm(epi_std)}),
         ]
-        for j, (img, title, cmap, vm) in enumerate(panels):
-            im = axes[i, j].imshow(img, cmap=cmap, vmin=0 if vm else None, vmax=vm)
+        for j, (img, title, cmap, kw) in enumerate(panels):
+            im = axes[i, j].imshow(img, cmap=cmap, **kw)
             axes[i, j].set_title(title)
             axes[i, j].axis("off")
             if cmap is not None:
@@ -122,6 +132,8 @@ def parse_args():
     ap.add_argument("--subset", type=int, default=2000, help="需與訓練時的 --subset 相同")
     ap.add_argument("--sample-frac", type=float, default=0.1,
                     help="AUSE / Spearman / AUROC 使用的像素抽樣比例（控制記憶體）")
+    ap.add_argument("--border", type=int, default=0,
+                    help="排除影像四邊各 N 個像素（256x256 解析度下），檢查卷積邊界效應；> 0 時輸出檔名加 _border<N>")
     ap.add_argument("--out-dir", default="outputs")
     return ap.parse_args()
 
@@ -131,6 +143,8 @@ def main():
     if not os.path.exists(args.ckpt):
         raise FileNotFoundError(f"Checkpoint not found: {args.ckpt}")
     tag = os.path.splitext(os.path.basename(args.ckpt))[0].replace("midas_small_", "")
+    if args.border > 0:
+        tag += f"_border{args.border}"
 
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -163,10 +177,19 @@ def main():
             depth = batch["depth"].to(device)
             gamma, nu, alpha, beta = forward_nig(model, rgb, depth.shape[-2:])
             alea, epi = uncertainties(nu, alpha, beta)
-            unc = {"aleatoric": alea, "epistemic": epi, "total": alea + epi}
+            total = alea + epi
+            unc = {"aleatoric": alea, "epistemic": epi, "total": total,
+                   "relative": torch.sqrt(total) / gamma}
 
-            non_sky = valid_mask(depth, exclude_sky=True) & torch.isfinite(gamma)
-            sky = valid_mask(depth, exclude_sky=False) & sky_mask(depth)
+            inner = torch.ones_like(depth, dtype=torch.bool)
+            if args.border > 0:
+                b = args.border
+                inner[..., :b, :] = False
+                inner[..., -b:, :] = False
+                inner[..., :, :b] = False
+                inner[..., :, -b:] = False
+            non_sky = valid_mask(depth, exclude_sky=True) & torch.isfinite(gamma) & inner
+            sky = valid_mask(depth, exclude_sky=False) & sky_mask(depth) & inner
 
             accumulate(acc, gamma, depth, non_sky)
             nll = nig_nll(depth, gamma, nu, alpha, beta)[non_sky]
@@ -213,6 +236,7 @@ def main():
         "checkpoint": args.ckpt,
         "val_images": len(val_pairs),
         "sample_frac": args.sample_frac,
+        "border_excluded_px": args.border,
         "sampled_non_sky_pixels": int(s["abs"].numel()),
         "nll_non_sky": nll_sum / max(nll_n, 1),
         "global_pixel_metrics_non_sky": depth_res,

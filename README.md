@@ -140,10 +140,12 @@ python eval_evidential.py                   # 預設 --ckpt outputs/midas_small_
 ```
 - Loss = NIG NLL + `--lam`（預設 0.01）× evidence regularizer + `--l1`（預設 1.0）× L1(γ, depth)。純 NLL 對 γ 的梯度會被預測變異數縮小；小規模比較（400 張、3 epochs）中加上 L1 的深度與不確定度排序皆較好，`--l1 0` 可還原純 Evidential loss。
 - 不確定度：aleatoric $= \beta/(\alpha-1)$、epistemic $= \beta/(\nu(\alpha-1))$（變異數，單位為深度平方）。
-- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json`、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.png`（RGB / GT / Pred / Error / Aleatoric / Epistemic）。
+- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json`、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.png`（RGB / GT / Pred / Error / Aleatoric / Epistemic，不確定度為 log 色階）。
+  - 不確定度種類另含 **relative** $= \sqrt{\text{total}}/\gamma$：絕對不確定度隨距離變大，依它剔除會先移除 AbsRel 本來就低的遠處像素，評估 AbsRel 時應看 relative。
+  - `--border N`：排除影像四邊各 N 像素（檢查卷積邊界效應），輸出檔名加 `_border<N>`。
   - **AUSE** 越小越好；**AURG** > 0 代表依不確定度剔除像素優於隨機剔除。
   - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無法區分），用於評估不確定度能否在推論時取代 sky mask。
-- 已知限制：目前預測的不確定度絕對值明顯偏大（排序有意義但未校準），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做校準。
+- 已知限制：不確定度尚未校準。完整訓練（2,000 張、5 epochs）後非天空像素的中位數合理（total 變異數 ≈ 1.35），但有極端長尾（少數像素 $\alpha \to 1$，平均值達 $10^6$ 量級），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做校準。
 
 ---
 
