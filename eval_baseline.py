@@ -156,6 +156,8 @@ def main():
     val_loader = DataLoader(val_ds, batch_size=8, shuffle=False, num_workers=0)
 
     model, head = load_checkpoint(ckpt_path, map_location=device)
+    if head == "nig":
+        raise SystemExit("This is an NIG checkpoint; use eval_evidential.py instead.")
     print(f"Head: {head}")
     model.to(device)
     model.eval()

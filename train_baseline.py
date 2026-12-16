@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 
 from test_loader import build_pairs, MinecraftDepthDataset
 from depth_masks import valid_mask
-from midas_model import HEADS, build_midas_small, save_checkpoint
+from midas_model import build_midas_small, save_checkpoint
 
 
 def set_seed(seed=42):
@@ -72,7 +72,7 @@ def parse_args():
     ap = argparse.ArgumentParser(description="MiDaS-Small deterministic baseline")
     ap.add_argument("--no-sky-mask", action="store_true",
                     help="訓練 loss 不排除天空（舊版行為），輸出檔名不加 _skymask")
-    ap.add_argument("--head", choices=HEADS, default="metric",
+    ap.add_argument("--head", choices=("metric", "legacy"), default="metric",
                     help="metric：重新初始化輸出層、移除 ReLU（預設）；legacy：舊版原樣 MiDaS 頭")
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--subset", type=int, default=2000, help="使用的影像對數量（train/val 8:2）")
