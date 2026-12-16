@@ -184,6 +184,8 @@ def parse_args():
     ap.add_argument("--no-amp", action="store_true", help="關閉 CUDA 混合精度")
     ap.add_argument("--sample-frac", type=float, default=0.05, help="test 不確定度指標的像素抽樣比例")
     ap.add_argument("--resume", action="store_true", help="從 out-dir 的 nig_train_state.pt 接續訓練")
+    ap.add_argument("--log-every", type=int, default=50, help="每幾個 batch 印一次進度")
+    ap.add_argument("--save-every-min", type=float, default=10.0, help="epoch 中途每隔幾分鐘存一次續跑狀態")
     ap.add_argument("--eval-only", action="store_true", help="跳過訓練，直接以 best checkpoint 評估 test")
     ap.add_argument("--out-dir", default=os.path.join(SCRIPT_DIR, "outputs"))
     return ap.parse_args()
@@ -191,6 +193,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    sys.stdout.reconfigure(line_buffering=True)  # Colab 的 !python 輸出不是終端機，避免進度被緩衝住看不到
     out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
 
@@ -211,20 +214,26 @@ def main():
     print(f"Dataset split -> train: {len(train_pairs)}, val: {len(val_pairs)}, test: {len(test_pairs)}")
     print(f"Loss: NLL + {args.lam} * Reg + {args.l1} * L1(gamma)")
 
-    def loader(p, augment, shuffle):
-        return DataLoader(FormalBaselineDataset(p, img_size=img_size, augment=augment),
-                          batch_size=args.batch_size, shuffle=shuffle,
+    def eval_loader(p):
+        return DataLoader(FormalBaselineDataset(p, img_size=img_size, augment=False),
+                          batch_size=args.batch_size, shuffle=False,
                           num_workers=args.num_workers, pin_memory=pin_mem)
 
-    train_loader = loader(train_pairs, True, True)
-    val_loader = loader(val_pairs, False, False)
-    test_loader = loader(test_pairs, False, False)
+    train_ds = FormalBaselineDataset(train_pairs, img_size=img_size, augment=True)
+    val_loader = eval_loader(val_pairs)
+    test_loader = eval_loader(test_pairs)
+    n_batches = (len(train_ds) + args.batch_size - 1) // args.batch_size
+
+    def epoch_order(ep):
+        """每個 epoch 固定的洗牌順序，epoch 中途斷線時可從同一位置接續。"""
+        return torch.randperm(len(train_ds), generator=torch.Generator().manual_seed(1000 + ep)).tolist()
 
     best_ckpt = os.path.join(out_dir, "midas_small_nig_best.pt")
     last_ckpt = os.path.join(out_dir, "midas_small_nig_last.pt")
     state_path = os.path.join(out_dir, "nig_train_state.pt")
     history = {k: [] for k in ("train_loss", "val_nll", "val_l1", "val_rmse", "val_abs_rel", "val_delta1")}
     best_val_l1, best_epoch, start_ep, total_min = float("inf"), 0, 1, 0.0
+    partial = None  # epoch 中途的進度：{"epoch", "batches_done", "tr_sum", "n_tr", "n_skip", "stepped", "ep_minutes"}
 
     if not args.eval_only:
         model = build_midas_small(head="nig", pretrained=True).to(device)
@@ -248,49 +257,84 @@ def main():
             scaler.load_state_dict(st["scaler"])
             history, best_val_l1, best_epoch = st["history"], st["best_val_l1"], st["best_epoch"]
             start_ep, total_min = st["epoch"] + 1, st["train_minutes"]
-            version, internal, gauss_next = st["py_random"]
-            random.setstate((version, tuple(internal), gauss_next))
-            torch.set_rng_state(st["torch_rng"])
-            print(f"Resumed from epoch {st['epoch']} (best epoch {best_epoch}, val L1 {best_val_l1:.4f})")
+            partial = st.get("partial")
+            where = (f"epoch {partial['epoch']} batch {partial['batches_done']}/{n_batches}"
+                     if partial else f"end of epoch {st['epoch']}")
+            print(f"Resumed from {where} (best epoch {best_epoch}, val L1 {best_val_l1:.4f})")
         elif args.resume:
             print(f"No state at {state_path}; training from scratch")
 
+        def save_state(epochs_done, partial_state):
+            # 先寫暫存檔再改名：斷線發生在寫檔途中時，舊的狀態檔仍完整
+            tmp = state_path + ".tmp"
+            torch.save({
+                "epoch": epochs_done, "partial": partial_state,
+                "epochs_total": args.epochs, "subset": args.subset,
+                "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+                "history": history, "best_val_l1": best_val_l1, "best_epoch": best_epoch,
+                "train_minutes": total_min,
+            }, tmp)
+            os.replace(tmp, state_path)
+
+        def train_step(batch):
+            """回傳 (loss 值或 None, 是否真的更新了參數)。"""
+            rgb = batch["rgb"].to(device, non_blocking=True)
+            depth = batch["depth"].to(device, non_blocking=True)
+            valid = valid_mask(depth, exclude_sky=True)
+            if not valid.any():
+                return None, False
+            optimizer.zero_grad()
+            gamma, nu, alpha, beta = predict_nig(model, rgb, depth.shape[-2:], amp_dtype)
+            loss, _, _ = evidential_loss(depth, gamma, nu, alpha, beta, valid, lam=args.lam)
+            if args.l1 > 0:
+                loss = loss + args.l1 * F.l1_loss(gamma[valid], depth[valid])
+            if not torch.isfinite(loss):
+                return float("nan"), False
+            if use_scaler:
+                prev_scale = scaler.get_scale()
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                return loss.item(), scaler.get_scale() >= prev_scale
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            return loss.item(), True
+
         for ep in range(start_ep, args.epochs + 1):
-            ep_t0 = time.time()
+            if partial and partial["epoch"] == ep:
+                b0, tr_sum, n_tr = partial["batches_done"], partial["tr_sum"], partial["n_tr"]
+                n_skip, stepped, prev_min = partial["n_skip"], partial["stepped"], partial["ep_minutes"]
+            else:
+                b0, tr_sum, n_tr, n_skip, stepped, prev_min = 0, 0.0, 0, 0, False, 0.0
+            partial = None
+            train_loader = DataLoader(train_ds, batch_size=args.batch_size,
+                                      sampler=epoch_order(ep)[b0 * args.batch_size:],
+                                      num_workers=args.num_workers, pin_memory=pin_mem)
+            ep_t0 = last_save = time.time()
             model.train()
-            tr_sum, n_tr, n_skip, stepped = 0.0, 0, 0, False
-            for batch in train_loader:
-                rgb = batch["rgb"].to(device, non_blocking=True)
-                depth = batch["depth"].to(device, non_blocking=True)
-                valid = valid_mask(depth, exclude_sky=True)
-                if not valid.any():
-                    continue
-
-                optimizer.zero_grad()
-                gamma, nu, alpha, beta = predict_nig(model, rgb, depth.shape[-2:], amp_dtype)
-                loss, _, _ = evidential_loss(depth, gamma, nu, alpha, beta, valid, lam=args.lam)
-                if args.l1 > 0:
-                    loss = loss + args.l1 * F.l1_loss(gamma[valid], depth[valid])
-                if not torch.isfinite(loss):
+            for i, batch in enumerate(train_loader, start=b0 + 1):  # i = 本 epoch 已完成的 batch 數
+                loss_val, did_step = train_step(batch)
+                if loss_val is not None and np.isfinite(loss_val):
+                    tr_sum += loss_val
+                    n_tr += 1
+                elif loss_val is not None:
                     n_skip += 1
-                    continue
+                stepped = stepped or did_step
 
-                if use_scaler:
-                    prev_scale = scaler.get_scale()
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                    if scaler.get_scale() >= prev_scale:
-                        stepped = True
-                else:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                    optimizer.step()
-                    stepped = True
-                tr_sum += loss.item()
-                n_tr += 1
+                elapsed = (time.time() - ep_t0) / 60.0
+                if i % args.log_every == 0:
+                    eta = elapsed / (i - b0) * (n_batches - i)
+                    print(f"  epoch {ep:02d} batch {i}/{n_batches} | avg loss {tr_sum / max(n_tr, 1):.4f} | "
+                          f"{prev_min + elapsed:.1f} min, epoch ETA {eta:.1f} min")
+                if (time.time() - last_save) / 60.0 >= args.save_every_min and i < n_batches:
+                    save_state(ep - 1, {"epoch": ep, "batches_done": i, "tr_sum": tr_sum, "n_tr": n_tr,
+                                        "n_skip": n_skip, "stepped": stepped, "ep_minutes": prev_min + elapsed})
+                    last_save = time.time()
+                    print(f"  (saved mid-epoch state at batch {i})")
 
             if stepped:
                 scheduler.step()
@@ -308,17 +352,9 @@ def main():
                 best_val_l1, best_epoch = vb["val_l1"], ep
                 save_checkpoint(model, best_ckpt, "nig")
 
-            ep_min = (time.time() - ep_t0) / 60.0
+            ep_min = prev_min + (time.time() - ep_t0) / 60.0
             total_min += ep_min
-            ps = random.getstate()
-            torch.save({
-                "epoch": ep, "epochs_total": args.epochs, "subset": args.subset,
-                "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
-                "history": history, "best_val_l1": best_val_l1, "best_epoch": best_epoch,
-                "train_minutes": total_min, "py_random": [ps[0], list(ps[1]), ps[2]],
-                "torch_rng": torch.get_rng_state(),
-            }, state_path)
+            save_state(ep, None)
             print(
                 f"Epoch {ep:02d}/{args.epochs} ({ep_min:.1f} min) | LR: {scheduler.get_last_lr()[0]:.2e} | "
                 f"Train Loss: {history['train_loss'][-1]:.4f} | Val NLL: {val['nll_non_sky']:.4f} | "
