@@ -23,3 +23,22 @@ python baseline/run_baseline.py
 - `loss_curve.png`：收斂曲線與驗證指標變化圖
 - `test_comparison_grid.png`：RGB / GT / Zero-Shot / Fine-Tuned / 絕對誤差對照圖
 - `midas_small_baseline_best.pt`：最佳驗證集權重
+
+## NIG 不確定度模型（`run_nig.py`）
+
+與上方 Baseline **共用同一套**資料切分、前處理、天空遮罩、優化器與排程（直接 import `run_baseline.py` 的 `FormalBaselineDataset`、`split_dataset`），差別只在：
+
+- 輸出頭改為 4 通道 NIG 參數 $(\gamma, \nu, \alpha, \beta)$，深度點估計取 $\gamma$
+- Loss = NIG NLL + 0.01 × evidence regularizer + 1.0 × L1(γ)，**一律以 float32 計算**（模型前向仍可用 AMP，避免 `lgamma` / `log` 在半精度下出現 NaN）
+- 依驗證集 γ 的 non-sky L1 挑選最佳權重（與 Baseline 相同標準）
+- test 額外輸出：NLL、不確定度與誤差的 Spearman、AUSE / AURG（絕對與相對不確定度）、天空 AUROC、不確定度熱圖
+
+```bash
+python baseline/run_nig.py                          # 全量 12,000 張、10 epochs
+python baseline/run_nig.py --subset 200 --epochs 1  # 小量測試
+python baseline/run_nig.py --resume                 # 斷線後從上一個 epoch 接續（--epochs / --subset 需相同）
+```
+
+Colab 使用 `baseline/run_nig_colab.ipynb`（輸出存到 Google Drive，斷線可續跑）。
+
+輸出：`nig_results.json`（深度指標欄位與 `baseline_results.json` 的 `finetuned_test` 對齊，可直接比較）、`loss_curve_nig.png`、`test_sparsification_nig.png`、`test_uncertainty_grid_nig.png`、`midas_small_nig_best.pt`、`nig_train_state.pt`（續跑用）。
