@@ -24,6 +24,8 @@
 ├── evidential.py         # NIG 參數轉換、Evidential loss、aleatoric / epistemic 不確定度
 ├── train_evidential.py   # MiDaS-Small + NIG 頭的 Evidential 訓練腳本
 ├── eval_evidential.py    # NIG checkpoint 的深度指標與不確定度品質（NLL、AUSE、Spearman、Sky AUROC）
+├── occupancy_grid.py     # 深度 -> 3D 點 -> 2D 局部佔用網格（俯仰角 / 地面由 GT 估計）
+├── eval_occupancy.py     # 比較 GT / baseline / NIG（含不確定度加權）建出的佔用網格
 ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本，請先看第 2 節安裝說明）
 └── .gitignore
 ```
@@ -147,6 +149,25 @@ python eval_evidential.py                   # 預設 --ckpt outputs/midas_small_
   - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無法區分），用於評估不確定度能否在推論時取代 sky mask。
 - 已知限制：不確定度尚未校準。完整訓練（2,000 張、5 epochs）後非天空像素的中位數合理（total 變異數 ≈ 1.35），但有極端長尾（少數像素 $\alpha \to 1$，平均值達 $10^6$ 量級），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做校準。
 
+### Step 6：2D 佔用網格（建圖）評估
+```bash
+python eval_occupancy.py            # 需要 Step 3 的 metric 頭與 Step 5 的 NIG checkpoint；--vfov 可改假設的 FOV
+```
+- 網格：相機前方 0–20、左右 ±10 方塊，每格 1 方塊；高於地面 0.3–2.0 的點算障礙物，地面 ±0.3 算可通行。只評估 GT 看得到的格子。
+- 假設：planar 深度（以平面擬合檢驗，優於任何 FOV 的 radial 假設）、垂直 FOV 70°（資料集未提供，60° / 80° 結論相同）、無側滾；俯仰角與地面高度由 GT 深度估計，GT 與預測網格共用（實際 agent 可由遊戲取得）。
+- 預測網格使用全部像素（推論時無 GT 可遮天空）。NIG 加權版每點權重 $e^{-u/\tau}$，$u$ 為 total 變異數或相對變異數 $(\sigma/\gamma)^2$；$\tau$ 在訓練 / 驗證皆未使用的 200 張影像上依 F1 選定。
+- 輸出 `outputs/eval_occupancy_vfov<FOV>_metrics.json`、`_examples.png`（TP 黑、FP 紅、FN 藍）、`_tau.png`。
+
+| 驗證集障礙物格（vfov 70°） | Precision | Recall | F1 | IoU |
+| :--- | :---: | :---: | :---: | :---: |
+| Baseline（metric 頭） | 0.776 | 0.698 | 0.735 | 0.581 |
+| NIG 不加權 | 0.707 | 0.674 | 0.690 | 0.526 |
+| NIG 加權（total，τ=1000） | 0.706 | 0.610 | 0.655 | 0.487 |
+| NIG 加權（relative，τ=10） | 0.707 | 0.609 | 0.654 | 0.486 |
+
+> 目前結果為**負面**：此建圖規則下不確定度加權沒有幫助（τ 皆選到搜尋上限，等同不加權；precision 不隨 τ 改變）。主要誤判來自平坦地面的高度被預測偏移而被當成障礙物，而模型在這些地方不確定度低；不確定度最高處反而是障礙物輪廓（深度斷層），加權會先刪掉真障礙物。
+
+
 ---
 
 ## 4. 目前 Baseline 參考基準（Epoch 5）
@@ -178,4 +199,4 @@ python eval_evidential.py                   # 預設 --ckpt outputs/midas_small_
 1. **Baseline 強化**：擴大至全量 12,000 筆切分（train / val / test）、補上 ImageNet 輸入標準化（Sky mask 已完成）。
 2. **不確定性量化**：NIG 4 參數頭與 Evidential Loss 已完成（`nig` branch）；待辦：MC Dropout 對照組、不確定度校準。
 3. **紋理與語意分析**：整合 `stemjara/minecraft-vanilla-frames` 與 Texture-aware regularization。
-4. **下游導航建圖**：實作不確定度加權（$e^{-\sigma^2/\tau}$）的 2D 局部佔用網格（Occupancy Grid）與定量／定性比較。
+4. **下游導航建圖**：單張影像的 2D 局部佔用網格與不確定度加權（$e^{-\sigma^2/\tau}$）已完成（`occupancy` branch），目前加權無幫助（見 Step 6）；待辦：以不確定度標記「未知格」的 risk–coverage 評估、地面高度誤差的處理。
