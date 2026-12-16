@@ -1,0 +1,1355 @@
+
+● 我看過了這個 repo，以下是目前的狀況。
+
+  Repo 與本機狀態
+
+  - 在 main 分支，跟
+    origin/main（Shouye0927/DL_Course）同步，沒有未提交的變更。總共 2 個
+    commit。
+  - 本機目前還不能直接跑訓練。 資料集
+    mc_depth_extracted/、outputs/（裡面放權重和結果圖）、還有 torch hub 的 MiDaS
+    快取，三樣都不在。要先跑 python download_data.py 下載資料，約 5.9
+    GB。如果要跑 eval_baseline.py，還需要從組員那邊拿到
+    midas_small_baseline.pt。
+  - 已經完成的：下載資料、DataLoader、MiDaS-Small baseline
+    的訓練與評估。待辦的項目（NIG/Evidential、MC Dropout、Occupancy
+    Grid）都還沒動。
+
+  Baseline 成績偏差，我找到幾個可能的原因
+
+  README 寫的 AbsRel 是 0.857，δ<1.25 是 0.339，近距離（0–10）的 AbsRel 甚至大於
+  1。這比單目深度估計正常的水準差很多，我推測主要原因如下：
+
+  1. 換最後一層的程式碼可能完全沒有作用（train_baseline.py:88-98
+     (train_baseline.py#L88-L98)）
+     根據我對 MiDaS 原始碼的印象，MiDaS_small 的 output_conv 最後一層是
+     nn.ReLU（因為 non_negative=True），不是 Conv2d。這樣 isinstance(last_conv,
+     nn.Conv2d) 會是 False，那一層不會被換掉。本機沒有 hub
+     快取，我沒辦法直接確認，可以用 print(model.scratch.output_conv) 檢查。
+     如果真的是這樣，會有兩個問題：
+     - ReLU 後面又接 softplus，預測值最小只能到 softplus(0) ≈ 0.69，而且輸出被
+       ReLU 截成 0 的像素，梯度會完全斷掉。
+     - 預訓練的頭輸出的是相對逆深度（disparity），也就是越近數值越大，但訓練目標
+       是公制深度，方向正好相反。只用 1,600 張圖訓練 5 個
+       epoch，很難把這個關係扭過來。這跟「近距離誤差特別大、遠距離 δ1
+       反而比較高」的現象吻合。
+     - 建議修法：直接把 output_conv[-1] 換成
+       nn.Identity()，或者讓模型改成預測逆深度或 log 深度。
+  2. 輸入沒有做 ImageNet 標準化（test_loader.py:39 (test_loader.py#L39)）
+     預訓練的骨幹網路預期輸入是標準化過的影像，現在直接餵 [0,1] 的值。README
+     的待辦清單有寫這項，但它對結果的影響可能比想像的大。
+  3. 規模太小：2,000 張的子集、5 個 epoch、沒有 lr schedule。這部分 README
+     也有寫到，只是記一下它也是成績差的原因之一。
+
+  小問題
+
+  - eval_baseline.py:126-129 (eval_baseline.py#L126-L129)：overall 區間用 <
+    100，far 區間卻用 <= 100，邊界不一致，剛好等於 100 的像素會被算進 far
+    卻不算進 overall。影響很小。
+  - 目前只有 train/val，沒有獨立的 test set，報告的數字來自驗證集。
+  - requirements.txt 沒有列 timm。README 有說明，但直接把它補進去比較省事。
+  - .gitignore 裡寫著「保留關鍵結果圖」，但實際上整個 outputs/
+    都被忽略了，註解跟規則對不起來。
+
+  最優先的應該是第 1 點。要的話我可以先修掉換頭的 bug、加上 ImageNet
+  標準化，另外開一支 train_baseline_v2.py，這樣不會動到現有的腳本，跟 README
+  的協作規範一致。
+
+
+> ok 我跑完了 我的部份是要做sky mask 可以幫我評估一下嗎
+
+● Baseline 結果與 README 一致（AbsRel 0.854，δ1 0.338），重現成功。有效像素佔
+  99.4%，代表天空並未被 < 100 濾掉，我接下來分析資料中天空的實際樣貌。
+
+● 我找到原因了：天空的深度被固定編碼為 90.5625，約佔 8%
+  的像素，並被算進評估中。接下來我會確認這個值是否只出現在天空，並看排除天空後
+  baseline 指標如何變化。
+
+
+● 我評估過了。結論是 sky mask 值得做，而且它會讓 baseline
+  的成績看起來更差，不是更好：目前遠距離那一段的分數，大部分其實是天空撐起來的。
+
+  天空在資料裡是怎麼編碼的
+
+  - 天空的 GT 深度固定是 90.5625，也就是 float16 的 far plane。它落在 < 100
+    的有效範圍內，所以目前的訓練和評估都把天空當成一般像素。
+  - 抽 200 張圖確認過，這個值確實只對應天空：
+    - 76% 的圖裡有天空。
+    - 天空像素的平均 RGB 是 (150, 184, 233)，其中 92% 是藍色 > 紅色。
+    - 這些像素集中在畫面上方。
+    - 深度落在 80 到 90.56 之間的遠方地形只占 0.3%，所以不太會跟天空搞混。
+  - 有 34% 的天空像素上方還有非天空的東西，例如樹葉的縫隙、懸崖下方看出去的天空
+    。所以「畫面上半部就是天空」這種推測規則不能用，mask 要直接從 GT 深度取。
+
+  排除天空之後，baseline 的成績（同樣 400 張驗證圖）
+
+  ┌───────────────────────────────┬──────────┬──────────┬──────────┬───────┐
+  │             範圍              │ 像素占比 │ AbsRel ↓ │ δ<1.25 ↑ │ MAE ↓ │
+  ├───────────────────────────────┼──────────┼──────────┼──────────┼───────┤
+  │ Overall，含天空（目前的算法） │   100%   │  0.854   │  0.338   │ 4.427 │
+  ├───────────────────────────────┼──────────┼──────────┼──────────┼───────┤
+  │ Overall，不含天空             │  91.0%   │  0.926   │  0.289   │ 3.748 │
+  ├───────────────────────────────┼──────────┼──────────┼──────────┼───────┤
+  │ 只算天空                      │   9.0%   │  0.125   │  0.837   │ 11.29 │
+  ├───────────────────────────────┼──────────┼──────────┼──────────┼───────┤
+  │ Far 40–100，含天空            │  12.2%   │  0.187   │  0.708   │ 13.84 │
+  ├───────────────────────────────┼──────────┼──────────┼──────────┼───────┤
+  │ Far 40–100，不含天空          │   3.2%   │  0.361   │  0.349   │ 20.93 │
+  └───────────────────────────────┴──────────┴──────────┴──────────┴───────┘
+
+  近距離和中距離的數字不變，因為天空只會落在 far 區間。
+  - Far 區間裡 73% 的像素是天空。README 寫的 far δ1 =
+    0.712，主要是因為「天空預測成接近 90」這件事比較容易做到。把天空拿掉後，far
+    δ1 只剩 0.349。
+  - 所以 README 第 4 節的基準數字應該改成以不含天空為主，天空另外列一行。
+
+  順便確認了上次懷疑的 bug
+
+  output_conv 的結構實際上是 ... Conv2d(32→1) → ReLU → Identity。最後一層是
+  Identity，所以 train_baseline.py:88-98 (train_baseline.py#L88-L98)
+  替換最後一層的程式碼確實沒有生效，預測值還是先經過 ReLU 再接 softplus。這個跟
+  sky mask 無關，但會影響你重新訓練之後的比較。
+
+  實作建議
+
+  1. mask 怎麼定義：用 sky = (depth - 90.5625).abs() < 1e-3，不要直接寫 ==
+     90.5625，避免型別轉換造成誤差。depth 的 resize 必須維持
+     NEAREST（目前就是），改成 bilinear 的話，天空邊緣會混出假的中間深度值。
+  2. 訓練：在 loss 的 valid 裡加上 & ~sky，讓模型不要學「天空等於 90」。
+  3. 評估：eval_baseline.py
+     的每個區間都多算一份不含天空的版本，天空另外列一行，方便跟舊的數字對照。
+  4. 要先跟組員講好的一點：排除天空之後，模型在天空像素上的輸出就完全沒有約束，
+     推論時又沒有 GT 可以拿來遮掉。到了下游的 occupancy
+     grid，天空可能被當成很近的障礙物。可以考慮多加一個 sky 的輸出通道，用 BCE
+     訓練，推論時拿來遮天空；或者在 evidential
+     版本裡，要求天空的不確定度必須高。這個要跟負責 NIG 和建圖的組員對齊。
+
+  這次分析用的腳本放在 C:\Users\oreoc\AppData\Local\Temp\claude\s\023212278388\s
+  cratchpad\sky_eval.py，結果存在 C:\Users\oreoc\AppData\Local\Temp\claude\s\023
+  212278388\scratchpad\sky_eval.json。要的話，我可以把第 1～3
+  點直接實作進專案，新增一個 sky_mask 工具函式，並更新
+  train/eval，同時保留舊版的指標可以對照。
+
+
+● Sky mask 已經加進 train 和 eval 了。用舊的 checkpoint 跑新版
+  eval，數字跟上次分析完全一樣，訓練也用小資料量測試跑通了。不過用 sky mask
+  實際重新訓練的完整模型還沒跑，那要交給你來跑。
+
+  你的第 4 點問題： 你這邊做完就算完成。在報告裡把它寫成「已知限制」：訓練時排除
+  了天空，推論時天空的輸出沒有約束，下游建圖需要另外處理。然後跟負責建圖的組員講
+  一聲，請他留意。不建議你現在就加 sky
+  輸出通道，因為那會改到模型的輸出頭，跟負責 NIG
+  的組員要做的修改直接衝突。這段我已經寫進 README 的註解裡了。
+
+  改了什麼
+
+  - 新增 depth_masks.py：sky_mask() 和 valid_mask()。天空判定為深度與 90.5625
+    的差小於 1e-3，train 和 eval 都共用這兩個函式。
+  - train_baseline.py
+    - 預設在 loss 裡排除天空。加上 --no-sky-mask 可以還原舊的行為。
+    - 驗證指標一律排除天空，這樣兩種訓練設定可以公平比較。
+    - 新增 --epochs、--subset、--out-dir 三個參數。
+    - 使用 sky mask 時，輸出檔名會加上 _skymask，不會覆蓋你現有的
+      midas_small_baseline.pt。
+  - eval_baseline.py
+    - 新增 --ckpt 參數，可以指定要評估的權重。
+    - 會同時輸出三組指標：排除天空（主要）、含天空（舊的定義，方便對照）、只算天
+      空。
+    - 誤差圖上的天空部分留白。
+    - 順便修正了上次提到的 overall 和 far 邊界不一致的問題。
+  - README.md：更新了用法，基準表格改成以排除天空的數字為主。
+
+  接下來你要跑的
+
+  python train_baseline.py                                              # 約 33
+  分鐘，輸出 midas_small_baseline_skymask.pt
+  python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask.pt
+  跑完後，拿 outputs/eval_baseline_skymask_metrics.json 裡的
+  global_pixel_metrics_non_sky，跟舊 baseline 不含天空的數字（AbsRel 0.926、δ1
+  0.289）比較，這就是報告裡「加 sky mask
+  前後」的對照。注意要比的是不含天空的這組，不是舊表上的 0.854。
+
+  要注意的事
+
+  - 這台電腦的 torch 是 CPU 版（2.15.0+cpu），也找不到 NVIDIA 驅動，所以訓練會用
+    CPU 跑。如果你其實有 NVIDIA 顯卡，照 README 2.2 節重裝 cu128 版的 torch
+    會快很多。
+  - 冒煙測試時，第 1 個 epoch 的 loss 約
+    8000。我用舊設定對照跑過，數字差不多，所以跟 sky mask
+    無關。原因應該是上次提到的那個 bug：模型頭沒有換掉，還在 ReLU 之後輸出
+    disparity。這會限制你的 sky mask
+    能帶來的改善幅度，可能需要跟組員討論誰要負責修。
+  - 我還沒有 commit。README 建議新實驗另外開 branch，需要的話我可以幫你開
+    feature/sky-mask 這個 branch 並 commit。
+
+
+> 可以幫我換掉模型頭嗎 還是是大工程
+
+● 不算大工程，大約改 20～30 行，主要動 train_baseline.py 和 eval_baseline.py
+  建模型的地方。真正比較花時間的是改完之後要重新訓練（CPU 上約 33 分鐘）。
+
+接下來換頭：把 output_conv
+  的最後一層重新初始化，並讓後面改用 Identity，由 softplus 保證輸出為正，同時在
+  checkpoint 記下頭的類型以便載入舊檔。 
+
+
+● 三項驗證都通過了，我把 README 也一起更新：
+
+● Update(README.md)
+  ⎿  Added 1 line
+      18  ├── check_extract.py      # 檢查解壓後的檔案數量與路徑格式
+      19  ├── test_loader.py        # Dataset / DataLoader 定義與單批次讀
+          取測試
+      20  ├── depth_masks.py        # 有效深度 / Sky mask 定義（天空 GT
+          深度固定為 90.5625）
+      21 +├── midas_model.py        # MiDaS-Small 建構（metric / legacy  
+         +輸出頭）與 checkpoint 存讀                                     
+      22  ├── train_baseline.py     # MiDaS-Small 確定性 Baseline 訓練腳
+          本
+      23  ├── eval_baseline.py      # 載入 baseline checkpoint 計算量化指
+          標與誤差圖
+      24  ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本
+          ，請先看第 2 節安裝說明）
+
+  Read 1 file (ctrl+o to expand)
+
+
+● 模型頭換好了，改動不大，已經在 sky branch 另外 commit 成 1a82717，跟你的
+  3bdb5b2 sky mask 分開。我還沒
+  push。用新頭重新訓練的完整模型還沒跑，那要你來跑。
+
+  改了什麼
+
+  - 新增 midas_model.py：train 和 eval 共用這裡建立模型。
+    - --head metric（預設）：最後一層 Conv2d(32→1) 重新初始化，初始預測約
+      5，並拿掉結尾的 ReLU。這一層的學習率是 1e-3，其餘維持 1e-4。
+    - --head legacy：舊的原樣頭，用來對照。
+  - checkpoint 會記錄用的是哪種頭，eval 載入時自動辨識。舊的
+    midas_small_baseline.pt 會被當成 legacy，照樣可以讀。
+  - 新頭輸出的檔名會加上 _metrichead，不會覆蓋舊的結果。README 也一起更新了。
+
+  驗證結果
+
+  - 用舊 checkpoint 跑 eval，數字完全沒變（不含天空的 AbsRel 0.926、δ1 0.289）。
+  - 冒煙測試設定相同：80 張圖、1 個 epoch，兩邊都有 sky mask。
+
+  ┌──────┬────────────┬────────────────────┬────────┐
+  │      │ Train Loss │ Val L1（不含天空） │ AbsRel │
+  ├──────┼────────────┼────────────────────┼────────┤
+  │ 舊頭 │    8391    │        53.0        │  89.8  │
+  ├──────┼────────────┼────────────────────┼────────┤
+  │ 新頭 │    35.1    │        5.76        │  2.39  │
+  └──────┴────────────┴────────────────────┴────────┘
+
+    只訓練了 8 步，這只能說明訓練一開始就站在合理的位置，不代表最終成績。
+  - 用 eval 讀新格式的
+    checkpoint，算出的數字跟訓練時印出來的一致，代表載入沒問題。
+
+  接下來要跑的（CPU 上每次約 33 分鐘）
+
+  報告做消融比較時，建議跑齊這三組：
+
+  python train_baseline.py                          # sky mask +
+  新頭（主要結果）
+  python train_baseline.py --head legacy            # sky mask + 舊頭（看 sky
+  mask 單獨的效果）
+  python eval_baseline.py --ckpt
+  outputs/midas_small_baseline_skymask_metrichead.pt
+  python eval_baseline.py --ckpt outputs/midas_small_baseline_skymask.pt
+  第三組就是你現有的舊 baseline，不用重跑。這樣可以分別看出 sky mask
+  和換頭各自帶來多少改善。
+
+  另外提醒：換頭會改變模型架構，NIG 那邊之後要把輸出改成 4 個通道，應該直接改
+  midas_model.py 的
+  build_midas_small。可以跟負責的組員說一聲，避免兩邊各寫一套。
+
+
+  另外，我看到你打開了 eval_baseline_skymask_metrichead_error.png，看起來新頭的
+  模型已經訓練完了。如果要，我可以幫你看
+  outputs/eval_baseline_skymask_metrichead_metrics.json，跟舊 baseline 比較，PR
+  的描述裡也可以放上結果。
+
+
+
+● 我已經把 sky push 上去了，遠端的 origin/sky 現在跟本機一樣
+
+  這次推上去的是兩個 commit：
+  - 3bdb5b2 sky mask
+  - 1a82717 Replace MiDaS head with a re-initialised metric depth head
+
+  main 沒有被改到。組員可以在 GitHub 的 sky branch 看到這些修改，或者在本機執行
+  git fetch 後再 git checkout sky 來試跑。之後要合併進 main
+  時，跟我說一聲，我再幫你開 PR。
+
+> 幫我看一下新頭的指標結果
+
+● 你連「sky mask + 舊頭」那組也跑完了，我把它也拿出來，三組一起比：
+
+
+
+● 「sky mask + 舊頭」那組數字異常：中遠距離 AbsRel 接近 1、δ1 接近 0，天空 MAE
+  為 89.82，像是模型崩潰成輸出常數（ReLU 全死、卡在
+  softplus(0)≈0.69）。我接著實際跑一次來確認這點，報告會用到。 · summary
+
+ 
+● 三組結果都看完了。結論是新頭帶來很大的改善。另外，「sky mask +
+  舊頭」那組確定是模型崩潰。
+
+  主要比較（不含天空，Overall）
+
+  ┌──────────────────────────┬────────┬────────┬─────────┬───────┬────────┐
+  │           設定           │ AbsRel │ δ<1.25 │ δ<1.25² │ MAE ↓ │ RMSE ↓ │
+  │                          │    ↓   │    ↑   │    ↑    │       │        │
+  ├──────────────────────────┼────────┼────────┼─────────┼───────┼────────┤
+  │ A. 舊 baseline（舊頭、無 │ 0.926  │ 0.289  │  0.525  │ 3.748 │ 7.885  │
+  │  sky mask）              │        │        │         │       │        │
+  ├──────────────────────────┼────────┼────────┼─────────┼───────┼────────┤
+  │ B. 舊頭 + sky mask       │ 0.853  │ 0.039  │  0.086  │ 7.720 │ 14.530 │
+  ├──────────────────────────┼────────┼────────┼─────────┼───────┼────────┤
+  │ C. 新頭 + sky mask       │ 0.348  │ 0.582  │  0.826  │ 1.997 │ 4.824  │
+  └──────────────────────────┴────────┴────────┴─────────┴───────┴────────┘
+
+  A → C 各距離區間（不含天空）
+
+  ┌────────────┬───────────────┬───────────────┬───────────────┐
+  │    區間    │    AbsRel     │      δ1       │      MAE      │
+  ├────────────┼───────────────┼───────────────┼───────────────┤
+  │ Near 0–10  │ 1.080 → 0.387 │ 0.283 → 0.565 │  1.94 → 0.97  │
+  ├────────────┼───────────────┼───────────────┼───────────────┤
+  │ Mid 10–40  │ 0.402 → 0.208 │ 0.299 → 0.652 │  7.92 → 4.06  │
+  ├────────────┼───────────────┼───────────────┼───────────────┤
+  │ Far 40–100 │ 0.361 → 0.226 │ 0.349 → 0.575 │ 20.93 → 13.38 │
+  └────────────┴───────────────┴───────────────┴───────────────┘
+
+  每個區間都進步了，最明顯的是近距離：AbsRel 降了約 64%，δ1 幾乎翻倍。
+
+  B 組：模型崩潰了，不是 sky mask 本身的問題
+
+  我檢查了最後一層的輸出，B 組有 99.8% 的像素卡在 ReLU 的
+  0，所以幾乎每個像素都預測成 0.694，也就是 softplus(0)。A 組只有 16%
+  的像素卡住，C 組新頭沒有 ReLU，所以不會發生這種事。
+
+  所以 B 組的數字不能當作「sky mask 讓結果變差」。比較正確的說法是：舊頭的 ReLU
+  本來就容易整個死掉，這次排除天空改變了訓練過程，剛好讓它死掉了。這其實是換頭有
+  必要的直接證據，報告裡可以拿來用。不過這只跑了一次（seed 42），不能說「加 sky
+  mask 一定會崩潰」。
+
+  天空的預測：在預期範圍內
+
+  C 組在天空像素上的 MAE 是 37.5，δ1 0.17，因為天空完全沒有參與訓練。不過 δ³ =
+  0.70，代表約 70% 的天空像素預測值在 46
+  以上。也就是說，模型大多把天空預測成「很遠」，不太會被當成近處的障礙物，對下游
+  建圖算是好消息。還是要記得：這只是模型剛好表現出來的結果，不是有被約束出來的。
+
+  報告還缺一組
+
+  目前看不出 C 組的進步有多少來自換頭、多少來自 sky mask，因為 B
+  組崩潰了，沒辦法拿來對照。建議再跑一組「新頭、不加 sky mask」，跟 C
+  比較，就能看出新頭之下 sky mask 單獨的效果：
+
+  python train_baseline.py --no-sky-mask
+  python eval_baseline.py --ckpt outputs/midas_small_baseline_metrichead.pt
+
+  另外提醒：這些數字都來自 2,000 張子集的驗證集，只訓練 5 個 epoch，也沒有獨立的
+  test set，報告裡要寫清楚。
+
+  要的話，等那組跑完後，我可以幫你把 README 第 4
+  節的基準表換成完整的消融表格。這次檢查 ReLU 的腳本放在 C:\Users\oreoc\AppData\
+  Local\Temp\claude\s\023212278388\scratchpad\dead_relu_check.py。
+
+> NIG 那邊之後要把輸出改成 4 個通道 可以在我這邊跑嗎
+
+● 可以，技術上沒有問題，你這台電腦就跑得動：
+
+  - 計算量幾乎不變：NIG 只是把最後一層從輸出 1 個通道改成 4 個（γ, ν, α,
+    β），骨幹網路完全一樣。Evidential loss
+    的計算量也很小，所以訓練時間跟現在差不多，CPU 上 5 個 epoch 約 30～35 分鐘。
+  - 程式碼已經準備好了：midas_model.py 的 build_midas_small
+    就是要改的地方。新增一個 head="nig"，把最後一層改成 Conv2d(32→4)，再對
+    ν、α、β 各自套上 softplus，確保它們是正值（α 還要加 1）。checkpoint
+    會記下頭的類型，所以 eval 讀檔也能沿用。sky mask 一樣可以直接套用。
+  - 唯一比較慢的是 MC Dropout 對照組：評估時要對每張圖跑 N 次前向傳播（通常 N =
+    10～20），在 CPU 上 eval 會從幾分鐘拉長到幾十分鐘。可以接受，但要預留時間。
+
+  不過要先跟組員確認一件事：NIG 原本是誰負責？ 如果有其他組員已經在做，你這邊再
+  做一份會重複，兩份實作也可能互相衝突。比較好的做法是：
+  - 如果那位組員還沒開始，或沒有 GPU，可以由你來跑，或你們一起做。
+  - 如果他已經在做，就請他直接根據 sky branch 上的 midas_model.py 來改，這樣 sky
+    mask 和新頭他都能直接用到。
+
+  確認好要由你這邊做的話，我可以從 sky 開一個新的 branch（例如 nig），新增
+  train_evidential.py，實作 NIG 頭、Evidential
+  loss，以及評估不確定度的指標。這樣也符合 README 說的「新架構另開新檔」。
+
+> 好 幫我開 nig branch 開始做
+
+
+● NIG 頭已經接好，底層是 sky。接下來我會加入 NIG 輸出頭與 evidential 的 loss
+  和不確定度計算，然後做訓練、評估和比較；MC Dropout 對照組另外再做。 · summary
+
+● Update(midas_model.py)
+  ⎿  Added 19 lines, removed 6 lines
+       6  #   舊版 train_baseline.py 想替換最後一層，但 output_conv[-1] 
+          是 Identity 而非 Conv2d，
+       7  #   所以替換從未生效；舊 checkpoint 皆屬此架構。
+       8  # metric：最後一層 Conv2d(32->1) 重新初始化、移除結尾 ReLU，直
+          接回歸公制深度（再經 softplus）。
+       9 -HEADS = ("metric", "legacy")                                   
+       9 +# nig：同 metric，但輸出 4 通道 (gamma, nu, alpha, beta) 的原始
+         +值，轉換見 evidential.py。                                     
+      10 +HEADS = ("metric", "legacy", "nig")                            
+      11 
+      12 
+      13  def _inverse_softplus(y):
+     ...
+      15 
+      16 
+      17  def build_midas_small(head="metric", pretrained=True, init_dept
+          h=5.0):
+      17 -    """建立 MiDaS_small；head 見 HEADS。init_depth 為 metric 頭
+         -初始預測深度。"""                                              
+      18 +    """建立 MiDaS_small；head 見 HEADS。init_depth 為 metric / 
+         +nig 頭初始預測深度。"""                                        
+      19      if head not in HEADS:
+      20          raise ValueError(f"head must be one of {HEADS}, got {he
+          ad!r}")
+      21      model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", pr
+          etrained=pretrained, trust_repo=True)
+      21 -    if head == "metric":                                       
+      22 +    if head in ("metric", "nig"):                              
+      23          oc = model.scratch.output_conv
+      24          idx = max(i for i, m in enumerate(oc) if isinstance(m,
+          nn.Conv2d))
+      25          old = oc[idx]
+      25 -        new = nn.Conv2d(old.in_channels, 1, kernel_size=1)     
+      26 -        # 權重接近 0、bias 使 softplus(bias) = init_depth，訓練
+         -初期輸出穩定                                                   
+      26 +        out_ch = 4 if head == "nig" else 1                     
+      27 +        new = nn.Conv2d(old.in_channels, out_ch, kernel_size=1)
+      28 +        # 權重接近 0、bias 決定初始輸出，訓練初期穩定          
+      29          nn.init.normal_(new.weight, std=1e-3)
+      28 -        nn.init.constant_(new.bias, _inverse_softplus(init_dept
+         -h))                                                            
+      30 +        with torch.no_grad():                                  
+      31 +            if head == "metric":                               
+      32 +                new.bias.fill_(_inverse_softplus(init_depth))  
+      33 +            else:                                              
+      34 +                # gamma = softplus(b) -> init_depth；nu = softp
+         +lus(b) -> 1；                                                  
+      35 +                # alpha = softplus(b) + 1 -> 2；beta = softplus
+         +(b) -> 10（初始 E[sigma^2] = beta/(alpha-1) = 10）             
+      36 +                new.bias.copy_(torch.tensor([                  
+      37 +                    _inverse_softplus(init_depth),             
+      38 +                    _inverse_softplus(1.0),                    
+      39 +                    _inverse_softplus(1.0),                    
+      40 +                    _inverse_softplus(10.0),                   
+      41 +                ]))                                            
+      42          oc[idx] = new
+      43          for j in range(idx + 1, len(oc)):
+      44              oc[j] = nn.Identity()  # 移除 ReLU，避免負值像素梯
+          度消失
+
+● Write(evidential.py)
+  ⎿  Wrote 66 lines to evidential.py
+       1 """Deep Evidential Regression (Amini et al., NeurIPS 2020) 的 NI
+         G 參數、損失與不確定度。
+       2
+       3 模型輸出 4 通道原始值 raw = [B, 4, H, W]，依序轉成：
+       4     gamma > 0      預測深度（NIG 平均）
+       5     nu    > 0      對平均的虛擬觀測數（evidence）
+       6     alpha > 1      Inverse-Gamma 形狀參數
+       7     beta  > 0      Inverse-Gamma 尺度參數
+       8 """
+       9 import math
+     … +57 lines (ctrl+o to expand)
+
+● 接著讓 baseline 的腳本不接受 nig 頭，避免誤用：
+
+● Update(train_baseline.py)
+  ⎿  Added 1 line, removed 1 line
+      72      ap = argparse.ArgumentParser(description="MiDaS-Small deter
+          ministic baseline")
+      73      ap.add_argument("--no-sky-mask", action="store_true",
+      74                      help="訓練 loss 不排除天空（舊版行為），輸
+          出檔名不加 _skymask")
+      75 -    ap.add_argument("--head", choices=HEADS, default="metric", 
+      75 +    ap.add_argument("--head", choices=("metric", "legacy"), def
+         +ault="metric",                                                 
+      76                      help="metric：重新初始化輸出層、移除 ReLU（
+          預設）；legacy：舊版原樣 MiDaS 頭")
+      77      ap.add_argument("--epochs", type=int, default=5)
+      78      ap.add_argument("--subset", type=int, default=2000, help="
+          使用的影像對數量（train/val 8:2）")
+
+● Update(train_baseline.py)
+  ⎿  Added 1 line, removed 1 line
+      10 
+      11  from test_loader import build_pairs, MinecraftDepthDataset
+      12  from depth_masks import valid_mask
+      13 -from midas_model import HEADS, build_midas_small, save_checkpoi
+         -nt                                                             
+      13 +from midas_model import build_midas_small, save_checkpoint     
+      14 
+      15 
+      16  def set_seed(seed=42):
+
+● Update(eval_baseline.py)
+  ⎿  Added 2 lines
+      156      val_loader = DataLoader(val_ds, batch_size=8, shuffle=Fals
+           e, num_workers=0)
+      157 
+      158      model, head = load_checkpoint(ckpt_path, map_location=devi
+           ce)
+      159 +    if head == "nig":                                         
+      160 +        raise SystemExit("This is an NIG checkpoint; use eval_
+          +evidential.py instead.")                                      
+      161      print(f"Head: {head}")
+      162      model.to(device)
+      163      model.eval()
+
+● 現在寫 train_evidential.py：
+
+● Write(train_evidential.py)
+  ⎿  Wrote 180 lines to train_evidential.py
+       1 """MiDaS-Small + NIG 輸出頭的 Deep Evidential Regression 訓練。
+       2
+       3 資料切分、sky mask、學習率設定與 train_baseline.py（metric 頭）
+         一致，預測深度取 gamma，
+       4 兩者指標可直接比較。
+       5 """
+       6 import argparse
+       7 import os
+       8 import random
+       9 import numpy as np
+     … +171 lines (ctrl+o to expand)
+● 接著寫 eval_evidential.py，指標的累加函式直接沿用 eval_baseline.py：
+
+● Write(eval_evidential.py)
+  ⎿  Wrote 245 lines to eval_evidential.py
+       1 """評估 NIG checkpoint：深度指標（與 eval_baseline.py 相同定義）
+         ＋ 不確定度品質。
+       2
+       3 不確定度指標：
+       4 - NLL：非天空像素的 Student-t 負對數似然（越低越好）。
+       5 - Sparsification / AUSE：依不確定度由高到低移除像素，看剩餘誤差
+         下降得多接近
+       6   「依真實誤差排序」的 oracle。AUSE 越小越好；AURG = 隨機移除與
+         之的面積差，> 0 代表不確定度有用。
+       7 - Spearman：不確定度與絕對誤差的等級相關。
+     … +238 lines (ctrl+o to expand)
+
+● 深度指標沿用 baseline 的定義，不確定度評估是新寫的；正式跑之前，我先做 NLL 與
+  AUSE/AURG 的兩項數學檢查。 · summary
+
+  Made 1 scratchpad edit +29 (ctrl+o to expand)
+
+● PowerShell(.\.venv\Scripts\python.exe "C:\Users\oreoc\AppData\Local\Temp\claud
+            e\s\023212278388\scratchpad\check_evidential_math.py" 2>$null)
+  ⎿  NLL max abs diff vs StudentT: 7.105427357601002e-15
+     constraints ok: True
+     random          AUSE=4.1390 AURG=-0.0039 spearman=-0.001
+     … +3 lines (ctrl+o to expand)
+
+● 數學檢查都通過了，NLL 與 Student-t 誤差僅 1e-15，AUROC
+  在可分與相同兩種情況分別為 0.98 與 0.49；接下來我會跑端到端的冒煙測試。
+  · summary
+
+● PowerShell($o = "C:\Users\oreoc\AppData\Local\Temp\claude\s\023212278388\scrat
+            chpad\nig_test"; .\.venv\Scripts\python.exe train_evidential.py
+            --epochs 2 --subset 80 --out-…)
+  ⎿  Using device: cpu
+     Sky mask in training loss: True | lambda: 0.01
+     Loading weights:  None
+     … +33 lines (ctrl+o to expand)
+
+● 冒煙測試顯示訓練到存檔、評估、畫圖都能跑通，但不確定度數值暴增到約 66 萬，且 γ
+  的深度準確度在第 2 個 epoch 變差。我接下來會加入 --l1 參數，用 400 張圖、3 個
+  epoch 比較 metric baseline、純 NIG 和 NIG 加 L1 三組。 · summary
+
+● Update(train_evidential.py)
+  ⎿  Added 2 lines
+      50      ap = argparse.ArgumentParser(description="MiDaS-Small + NIG
+           evidential training")
+      51      ap.add_argument("--no-sky-mask", action="store_true", help=
+          "訓練 loss 不排除天空")
+      52      ap.add_argument("--lam", type=float, default=0.01, help="ev
+          idence regularizer 權重 lambda")
+      53 +    ap.add_argument("--l1", type=float, default=0.0,           
+      54 +                    help="額外的 L1(gamma, depth) 權重；NLL 對 
+         +gamma 的梯度會被變異數縮小，加上可穩定深度學習")               
+      55      ap.add_argument("--epochs", type=int, default=5)
+      56      ap.add_argument("--subset", type=int, default=2000, help="
+          使用的影像對數量（train/val 8:2）")
+      57      ap.add_argument("--out-dir", default="outputs")
+
+● Update(train_evidential.py)
+  ⎿  Added 2 lines
+      111              optimizer.zero_grad()
+      112              gamma, nu, alpha, beta = forward_nig(model, rgb, d
+           epth.shape[-2:])
+      113              loss, _, _ = evidential_loss(depth, gamma, nu, alp
+           ha, beta, valid, lam=args.lam)
+      114 +            if args.l1 > 0:                                   
+      115 +                loss = loss + args.l1 * F.l1_loss(gamma[valid]
+          +, depth[valid])                                               
+      116              if not torch.isfinite(loss):
+      117                  print("Warning: non-finite loss, batch skipped
+           ")
+      118                  continue
+
+● Update(train_evidential.py)
+  ⎿  Added 3 lines, removed 2 lines
+      138                  m = compute_metrics(gamma, depth, valid=valid)
+      139                  va["nll"] += nll.item()
+      140                  va["l1"] += F.l1_loss(gamma[valid], depth[vali
+           d]).item()
+      141 -                va["alea"] += alea[valid].mean().item()       
+      142 -                va["epi"] += epi[valid].mean().item()         
+      141 +                # 用中位數：alpha 接近 1 時少數像素的變異數極 
+          +大，平均會被拉爆                                              
+      142 +                va["alea"] += alea[valid].median().item()     
+      143 +                va["epi"] += epi[valid].median().item()       
+      144                  for k in ("rmse", "abs_rel", "delta1"):
+      145                      va[k] += m[k]
+      146                  n_va += 1
+
+● Update(train_evidential.py)
+  ⎿  Added 1 line, removed 1 line
+      155          print(
+      156              f"Epoch {ep}/{epochs} | Train Loss: {hist['train_l
+           oss'][-1]:.4f} | Val NLL: {va['nll']:.4f} | "
+      157              f"Val L1 (non-sky): {va['l1']:.4f} | RMSE: {va['rm
+           se']:.3f} | AbsRel: {va['abs_rel']:.3f} | "
+      158 -            f"delta<1.25: {va['delta1']:.3f} | mean aleatoric:
+          - {va['alea']:.3f} | mean epistemic: {va['epi']:.3f}"          
+      158 +            f"delta<1.25: {va['delta1']:.3f} | median aleatori
+          +c: {va['alea']:.3f} | median epistemic: {va['epi']:.3f}"      
+      159          )
+      160          if last_vis is not None:
+      161              save_uncertainty_grid(*last_vis, os.path.join(out_
+           dir, f"vis_nig{suffix}_ep{ep}.png"))
+
+● Update(train_evidential.py)
+  ⎿  Added 1 line, removed 1 line
+      67      set_seed(42)
+      68      device = torch.device("cuda" if torch.cuda.is_available() e
+          lse "cpu")
+      69      print("Using device:", device)
+      70 -    print(f"Sky mask in training loss: {use_sky_mask} | lambda:
+         - {args.lam}")                                                  
+      70 +    print(f"Sky mask in training loss: {use_sky_mask} | lambda:
+         + {args.lam} | l1: {args.l1}")                                  
+      71 
+      72      pairs = build_pairs()
+      73      random.shuffle(pairs)
+
+● Update(train_evidential.py)
+  ⎿  Added 1 line, removed 1 line
+      171      axes[1].set_xlabel("Epoch")
+      172      axes[1].legend()
+      173      axes[1].grid(True, alpha=0.3)
+      174 -    fig.suptitle(f"MiDaS-Small + NIG (sky mask: {use_sky_mask}
+          -, lambda: {args.lam})")                                       
+      174 +    fig.suptitle(f"MiDaS-Small + NIG (sky mask: {use_sky_mask}
+          +, lambda: {args.lam}, l1: {args.l1})")                        
+      175      plt.tight_layout()
+      176      curve_path = os.path.join(out_dir, f"loss_curve_nig{suffix
+           }.png")
+      177      ckpt_path = os.path.join(out_dir, f"midas_small_nig{suffix
+           }.pt")
+
+● PowerShell(.\.venv\Scripts\python.exe train_baseline.py --epochs 3 --subset
+            400 --out-dir "C:\Users\oreoc\AppData\Local\Temp\claude\s\0232122783
+            88\scratchpad\cmp_metric" 2…)
+  ⎿  Epoch 1/3 | Train Loss: 18.5951 | Val L1 (non-sky): 3.5417 | RMSE: 7.2
+     90 | AbsRel: 1.002 | delta<1.25: 0.167
+     Epoch 2/3 | Train Loss: 9.4883 | Val L1 (non-sky): 3.1130 | RMSE: 6.24
+     … +3 lines (ctrl+o to expand)
+
+● PowerShell(.\.venv\Scripts\python.exe train_evidential.py --epochs 3 --subset
+            400 --out-dir "C:\Users\oreoc\AppData\Local\Temp\claude\s\0232122783
+            88\scratchpad\cmp_nig" 2>…)
+  ⎿  Epoch 1/3 | Train Loss: 3.3616 | Val NLL: 2.5810 | Val L1 (non-sky): 3
+     .3223 | RMSE: 7.787 | AbsRel: 0.799 | delta<1.25:
+      0.233 | median aleatoric: 11655.094 | median epistemic: 5557.826
+     … +6 lines (ctrl+o to expand)
+
+● PowerShell(.\.venv\Scripts\python.exe train_evidential.py --epochs 3 --subset
+            400 --l1 1.0 --out-dir "C:\Users\oreoc\AppData\Local\Temp\claude\s\0
+            23212278388\scratchpad\cm…)
+  ⎿  Epoch 1/3 | Train Loss: 8.7744 | Val NLL: 2.7106 | Val L1 (non-sky): 3
+     .2457 | RMSE: 7.108 | AbsRel: 0.617 | delta<1.25:
+      0.183 | median aleatoric: 57879.672 | median epistemic: 24691.586
+     … +6 lines (ctrl+o to expand)
+
+● 三組設定的結果中，NIG 兩種方法的深度準確度與 metric baseline 相當，部分指標還
+  更好，但不確定度數值偏大。接下來我會檢查不確定度高的地方，誤差是否也真的較大。
+  · summary
+
+● PowerShell($s = "C:\Users\oreoc\AppData\Local\Temp\claude\s\023212278388\scrat
+            chpad"; foreach ($d in 'cmp_nig','cmp_nig_l1') { "== $d";
+            .\.venv\Scripts\python.exe eval_evi…)
+  ⎿  == cmp_nig
+
+     [overall   ] pixels= 4829387 | MAE=2.644 | RMSE=7.195 | AbsRel=0.730 |
+     … +18 lines (ctrl+o to expand)
+
+● 結果很清楚，我把 --l1 的預設值設為 1.0：
+
+● Update(train_evidential.py)
+  ⎿  Added 1 line, removed 1 line
+      50      ap = argparse.ArgumentParser(description="MiDaS-Small + NIG
+           evidential training")
+      51      ap.add_argument("--no-sky-mask", action="store_true", help=
+          "訓練 loss 不排除天空")
+      52      ap.add_argument("--lam", type=float, default=0.01, help="ev
+          idence regularizer 權重 lambda")
+      53 -    ap.add_argument("--l1", type=float, default=0.0,           
+      53 +    ap.add_argument("--l1", type=float, default=1.0,           
+      54                      help="額外的 L1(gamma, depth) 權重；NLL 對 
+          gamma 的梯度會被變異數縮小，加上可穩定深度學習")
+      55      ap.add_argument("--epochs", type=int, default=5)
+      56      ap.add_argument("--subset", type=int, default=2000, help="
+          使用的影像對數量（train/val 8:2）")
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(README.md)
+  ⎿  Added 4 lines, removed 1 line
+      18  ├── check_extract.py      # 檢查解壓後的檔案數量與路徑格式
+      19  ├── test_loader.py        # Dataset / DataLoader 定義與單批次讀
+          取測試
+      20  ├── depth_masks.py        # 有效深度 / Sky mask 定義（天空 GT
+          深度固定為 90.5625）
+      21 -├── midas_model.py        # MiDaS-Small 建構（metric / legacy  
+         -輸出頭）與 checkpoint 存讀                                     
+      21 +├── midas_model.py        # MiDaS-Small 建構（metric / legacy /
+         + nig 輸出頭）與 checkpoint 存讀                                
+      22  ├── train_baseline.py     # MiDaS-Small 確定性 Baseline 訓練腳
+          本
+      23  ├── eval_baseline.py      # 載入 baseline checkpoint 計算量化指
+          標與誤差圖
+      24 +├── evidential.py         # NIG 參數轉換、Evidential loss、alea
+         +toric / epistemic 不確定度                                     
+      25 +├── train_evidential.py   # MiDaS-Small + NIG 頭的 Evidential  
+         +訓練腳本                                                       
+      26 +├── eval_evidential.py    # NIG checkpoint 的深度指標與不確定度
+         +品質（NLL、AUSE、Spearman、Sky AUROC）                         
+      27  ├── requirements.txt      # 開發環境套件清單（含 cu128 鎖定版本
+          ，請先看第 2 節安裝說明）
+      28  └── .gitignore
+      29  ```
+
+● Update(README.md)
+  ⎿  Added 14 lines
+      131  - `outputs/eval_<tag>_metrics.json`：主要指標 `global_pixel_me
+           trics_non_sky`（排除天空），另附舊定義 `global_pixel_metrics_w
+           ith_sky_legacy` 與 `sky_only_metrics` 供對照
+      132  - `outputs/eval_<tag>_error.png`（RGB / GT Depth / Pred Depth
+           / Abs Error 視覺化，天空留白）
+      133 
+      134 +### Step 5：訓練與評估 NIG（Evidential）模型                  
+      135 +輸出頭改為 4 通道 NIG 參數 $(\gamma, \nu, \alpha, \beta)$，預 
+          +測深度取 $\gamma$；資料切分、sky mask 與學習率與 Step 3 的 met
+          +ric 頭一致，指標可直接比較。                                  
+      136 +                                                              
+      137 +```bash                                                       
+      138 +python train_evidential.py                  # 輸出 outputs/mid
+          +as_small_nig_skymask.pt                                       
+      139 +python eval_evidential.py                   # 預設 --ckpt outp
+          +uts/midas_small_nig_skymask.pt                                
+      140 +```                                                           
+      141 +- Loss = NIG NLL + `--lam`（預設 0.01）× evidence regularizer 
+          ++ `--l1`（預設 1.0）× L1(γ, depth)。純 NLL 對 γ 的梯度會被預測
+          +變異數縮小；小規模比較（400 張、3 epochs）中加上 L1 的深度與不
+          +確定度排序皆較好，`--l1 0` 可還原純 Evidential loss。         
+      142 +- 不確定度：aleatoric $= \beta/(\alpha-1)$、epistemic $= \beta
+          +/(\nu(\alpha-1))$（變異數，單位為深度平方）。                 
+      143 +- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json` 
+          +、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.
+          +png`（RGB / GT / Pred / Error / Aleatoric / Epistemic）。     
+      144 +  - **AUSE** 越小越好；**AURG** > 0 代表依不確定度剔除像素優於
+          +隨機剔除。                                                    
+      145 +  - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無 
+          +法區分），用於評估不確定度能否在推論時取代 sky mask。         
+      146 +- 已知限制：目前預測的不確定度絕對值明顯偏大（排序有意義但未校
+          +準），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做
+          +校準。                                                        
+      147 +                                                              
+      148  ---
+      149 
+      150  ## 4. 目前 Baseline 參考基準（Epoch 5）
+● Update(README.md)
+  ⎿  Added 1 line, removed 1 line
+      174 
+      175  ### 待實作項目（對齊 Proposal）
+      176  1. **Baseline 強化**：擴大至全量 12,000 筆切分（train / val /
+           test）、補上 ImageNet 輸入標準化（Sky mask 已完成）。
+      177 -2. **不確定性量化**：將輸出頭改為 NIG 4 參數 $(\gamma, \nu, \a
+          -lpha, \beta)$ 並實作 Evidential Loss，同時加入 MC Dropout 作為
+          -對照組。                                                      
+      177 +2. **不確定性量化**：NIG 4 參數頭與 Evidential Loss 已完成（`n
+          +ig` branch）；待辦：MC Dropout 對照組、不確定度校準。         
+      178  3. **紋理與語意分析**：整合 `stemjara/minecraft-vanilla-frames
+           ` 與 Texture-aware regularization。
+      179  4. **下游導航建圖**：實作不確定度加權（$e^{-\sigma^2/\tau}$）
+           的 2D 局部佔用網格（Occupancy Grid）與定量／定性比較。
+
+● 最後確認所有檔案都能正常解析、參數也都正確：
+
+● PowerShell(.\.venv\Scripts\python.exe -m py_compile midas_model.py
+            evidential.py train_evidential.py eval_evidential.py
+            train_baseline.py eval_baseline.py; if ($?) { "comp…)
+  ⎿  compile ok
+
+     usage: train_evidential.py [-h] [--no-sky-mask] [--lam LAM] [--l1 L1]
+     … +12 lines (ctrl+o to expand)
+
+● NIG 已經在 nig branch 上做完，從訓練到評估的整條流程都跑過了。不過目前只用 400
+  張圖跑了 3 個 epoch 的小實驗，完整規模（2,000 張、5 個
+  epoch）的訓練還沒跑。修改還沒 commit，也還沒 push。
+
+  新增和修改的檔案
+
+  - midas_model.py：新增 head="nig"，輸出 4 個通道 (γ, ν, α,
+    β)。初始值設成：預測深度約 5、α = 2、初始變異數約 10。
+  - evidential.py：NIG 參數轉換、Evidential loss（Amini et al. 2020），以及
+    aleatoric 和 epistemic 兩種不確定度。我已經檢查過，NLL 公式跟 Student-t
+    的誤差只有 1e-15。
+  - train_evidential.py：資料切分、sky mask、學習率都跟 metric baseline
+    一樣，所以指標可以直接比較。
+  - eval_evidential.py：
+    - 深度指標，定義跟 baseline 相同。
+    - 不確定度評估：NLL、AUSE 和 AURG（sparsification curve）、不確定度與誤差的
+      Spearman 相關。
+    - Sky AUROC：檢查天空的不確定度是不是比其他地方高。
+  - train_baseline.py 和 eval_baseline.py 現在會擋掉 NIG
+    的頭，避免用錯腳本。README 新增了 Step 5。
+
+  小規模實驗做了什麼調整（400 張、3 個 epoch）
+
+  用純 Evidential loss 時，不確定度的排序幾乎沒有意義（aleatoric 的 Spearman
+  只有 0.02）。所以我在 loss 裡加了 γ 的 L1，預設權重 1.0；如果要回到純
+  Evidential loss，可以設 --l1 0。加上 L1 後：
+
+  ┌──────────────────┬──────┬────────┬──────┬────────────────────┬───────────┐
+  │                  │ MAE  │ AbsRel │ NLL  │ epistemic Spearman │ Sky AUROC │
+  ├──────────────────┼──────┼────────┼──────┼────────────────────┼───────────┤
+  │ 純 NIG           │ 2.64 │ 0.730  │ 2.31 │        0.32        │   0.947   │
+  ├──────────────────┼──────┼────────┼──────┼────────────────────┼───────────┤
+  │ NIG + L1（預設） │ 2.39 │ 0.414  │ 2.26 │        0.43        │   0.942   │
+  └──────────────────┴──────┴────────┴──────┴────────────────────┴───────────┘
+
+  這只是一次很短的實驗、只用一個 seed，所以 --l1 1.0
+  是根據有限的證據選的，報告裡要說清楚。
+
+  對你的 sky mask 是好消息
+
+  Sky AUROC 約 0.94，天空的 epistemic
+  不確定度比其他地方高好幾個數量級。也就是說，推論時可以用不確定度把天空篩掉，這
+  剛好可以回應「推論時天空輸出沒有約束」那個限制，報告可以寫進去。
+
+  還沒解決的問題
+
+  - 不確定度的數值偏大，還沒校準：非天空像素的 aleatoric 中位數約
+    3,866，換算標準差約 62 格，但實際的 MAE 只有
+    2.4。排序有意義，但數值本身不能直接當成誤差來用。下游用 e^{−σ²/τ} 加權時，τ
+    要跟著調，或者另外做校準。
+  - 還沒做 MC Dropout 對照組，也還沒做校準。
+
+  接下來要跑的（CPU 上大約各 35 分鐘）
+
+  python train_evidential.py
+  python eval_evidential.py
+  跑完後，可以拿 eval_nig_skymask_metrics.json 的深度指標，跟 metric baseline
+  的結果比較（AbsRel 0.348、δ1 0.582）。
+
+  要我把這些改動 commit 到 nig 嗎？我會分成兩個 commit：一個是 NIG
+  本身，另一個是 baseline 腳本加上的防呆檢查。
+
+> 我跑完了可以幫我對比嗎
+  ⎿  1 skill available
+
+● PowerShell(Get-ChildItem outputs -Filter "*nig*" | Select-Object
+            Length,LastWriteTime,Name; $n = Get-Content
+            outputs\eval_nig_skymask_metrics.json -Raw | ConvertFrom-Json;…)
+  ⎿    Length LastWriteTime          Name
+       ------ -------------          ----
+         3098 2026/12/16 下午 02:11:34 eval_nig_skymask_metrics.json
+     … +68 lines (ctrl+o to expand)
+
+  Read 2 files (ctrl+o to expand)
+
+● 我把兩個模型做了比較。兩個都是 sky mask，第 5 個 epoch，用同樣 400
+  張驗證圖、不含天空的像素來算。整體來說：NIG 在近距離更準，中、遠距離比 metric
+  baseline
+  差一些；不確定度本身的品質不錯。這些都只跑了一次，而且是在驗證集上的結果。
+
+  深度準確度：NIG 的 γ 與 metric baseline 比較
+
+  ┌──────────────────┬────────┬───────┬────────┬──────────┬───────┬───────┐
+  │ 區間（像素占比） │        │ MAE ↓ │ RMSE ↓ │ AbsRel ↓ │ δ1 ↑  │ δ2 ↑  │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │ Overall          │ Metric │ 1.997 │ 4.824  │  0.348   │ 0.582 │ 0.826 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │                  │ NIG    │ 2.088 │ 5.137  │  0.274   │ 0.545 │ 0.842 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │ Near 0–10（78%） │ Metric │ 0.972 │ 2.363  │  0.387   │ 0.565 │ 0.811 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │                  │ NIG    │ 0.838 │ 1.803  │  0.284   │ 0.551 │ 0.849 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │ Mid 10–40（19%） │ Metric │ 4.060 │ 6.115  │  0.208   │ 0.652 │ 0.888 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │                  │ NIG    │ 4.492 │ 6.330  │  0.230   │ 0.543 │ 0.836 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │ Far 40–100（4%） │ Metric │ 13.38 │ 18.27  │  0.226   │ 0.575 │ 0.819 │
+  ├──────────────────┼────────┼───────┼────────┼──────────┼───────┼───────┤
+  │                  │ NIG    │ 16.55 │ 21.40  │  0.276   │ 0.427 │ 0.726 │
+  └──────────────────┴────────┴───────┴────────┴──────────┴───────┴───────┘
+
+  - NIG 在近距離幾乎每項都比較好：RMSE 降了 24%，AbsRel 降了 27%。所以整體的
+    AbsRel 也比較好（0.348 → 0.274）。
+  - 中、遠距離比較差，原因應該跟 NLL loss
+    的設計有關：模型對遠處的預測變異數本來就大，NLL
+    會自動降低這些像素的權重，於是模型把力氣花在近處。
+  - 對導航來說，這個取捨算是有利的，因為近處的障礙物最重要。報告裡可以這樣解釋，
+    但要注意這只跑了一次。
+
+  不確定度品質：比上次 400 張的小實驗好很多
+
+  ┌───────────┬────────────┬───────────────┬───────────────┬─────────────┐
+  │           │ Spearman ↑ │ AUSE (RMSE) ↓ │ AURG (RMSE) ↑ │ Sky AUROC ↑ │
+  ├───────────┼────────────┼───────────────┼───────────────┼─────────────┤
+  │ aleatoric │   0.693    │     1.032     │     3.483     │    0.945    │
+  ├───────────┼────────────┼───────────────┼───────────────┼─────────────┤
+  │ epistemic │   0.700    │     1.015     │     3.500     │    0.942    │
+  ├───────────┼────────────┼───────────────┼───────────────┼─────────────┤
+  │ total     │   0.697    │     1.029     │     3.486     │    0.943    │
+  └───────────┴────────────┴───────────────┴───────────────┴─────────────┘
+
+  - Spearman 約 0.70（小實驗時是 0.43），不確定度跟實際誤差的排序一致性很高。
+  - 以 RMSE 看 sparsification 很好：從曲線圖看，只要移除最不確定的 20%
+    像素，RMSE 就從 5.1 降到約 2.0。
+  - AbsRel 的 sparsification 不理想，AURG 是 −0.025，比隨機移除還差。這不是
+    bug：目前的不確定度是絕對值，會隨距離變大，所以最先被移除的是遠處的像素，而
+    遠處像素的 AbsRel 本來就比較低。這種情況應該改用相對不確定度 σ/γ 來做 AbsRel
+    的 sparsification 才公平。
+  - 數值大小比預期合理：非天空像素的 total 變異數中位數是 1.35（σ ≈
+    1.2），跟近距離的 MAE 0.84 在同一個數量級。小實驗時的「數值爆掉」現象，現在
+    只剩極端值，所以平均值被少數像素拉到 440 萬。
+  - Sky AUROC 0.94：用不確定度就能把天空分出來，這點已經確認。
+
+  從視覺化圖看到的問題
+
+  - 不確定度合理地集中在深度不連續的邊緣、樹葉縫隙、天空交界處，以及第 4 張室內
+    圖裡熔爐的開口。熔爐開口剛好也是誤差最大的地方，這是報告很好的定性例子。
+  - 影像外圍一圈有假的高不確定度，第 1、3 張最明顯。這應該是卷積 padding
+    造成的邊界效應。下游建圖時，可以直接裁掉邊緣幾個像素。
+  - 天空在圖上看起來不夠亮，這是畫圖的問題：色階上限是用 99
+    百分位決定的，結果被邊界的極端值撐大，天空就顯得暗。改用 log
+    色階會清楚很多。
+
+  可以接著做的修改（都很小）
+
+  1. 在 eval 裡加入相對不確定度 σ/γ 的 sparsification，讓 AbsRel 的評估更公平。
+  2. 不確定度視覺化改用 log 色階。
+  3. 評估時可以選擇排除影像邊界，看看邊界效應的影響有多大。
+
+  另外提醒，nig branch 上的修改都還沒 commit。要我先 commit，再做上面這三項嗎？
+
+> 好 先commit再做那三個修改
+
+
+● 三項都改好了，接下來用訓練好的 checkpoint
+  跑兩次評估：預設不排除邊界，另一次排除 8 像素邊界。預設那次會重新產生
+  outputs/eval_nig_skymask_*，原有三種不確定度數值不變，另外多出
+  relative，圖也改用 log 色階。 · summary
+
+
+● log 色階的效果很明顯，第 1、2 張的天空與第 3 張的上半部都顯示高不確定度，第 3
+  張還能看出不確定度隨距離平滑增加。接著我會更新 README。 · summary
+
+● Update(README.md)  ⎿  Added 3 lines, removed 1 line
+      140  ```
+      141  - Loss = NIG NLL + `--lam`（預設 0.01）× evidence regularizer
+           + `--l1`（預設 1.0）× L1(γ, depth)。純 NLL 對 γ 的梯度會被預測
+           變異數縮小；小規模比較（400 張、3 epochs）中加上 L1 的深度與不
+           確定度排序皆較好，`--l1 0` 可還原純 Evidential loss。
+      142  - 不確定度：aleatoric $= \beta/(\alpha-1)$、epistemic $= \beta
+           /(\nu(\alpha-1))$（變異數，單位為深度平方）。
+      143 -- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json` 
+          -、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.
+          -png`（RGB / GT / Pred / Error / Aleatoric / Epistemic）。     
+      143 +- `eval_evidential.py` 輸出 `outputs/eval_<tag>_metrics.json` 
+          +、`_sparsification.png`（Sparsification 曲線）、`_uncertainty.
+          +png`（RGB / GT / Pred / Error / Aleatoric / Epistemic，不確定 
+          +度為 log 色階）。                                             
+      144 +  - 不確定度種類另含 **relative** $= \sqrt{\text{total}}/\gamm
+          +a$：絕對不確定度隨距離變大，依它剔除會先移除 AbsRel 本來就低的
+          +遠處像素，評估 AbsRel 時應看 relative。                       
+      145 +  - `--border N`：排除影像四邊各 N 像素（檢查卷積邊界效應）， 
+          +輸出檔名加 `_border<N>`。                                     
+      146    - **AUSE** 越小越好；**AURG** > 0 代表依不確定度剔除像素優於
+           隨機剔除。
+      147    - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無
+           法區分），用於評估不確定度能否在推論時取代 sky mask。
+      148  - 已知限制：目前預測的不確定度絕對值明顯偏大（排序有意義但未校
+           準），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做
+           校準。
+
+● README
+  裡「已知限制」那句是根據小實驗寫的，完整訓練的結果已經不一樣了，我一起修正：
+
+● Update(README.md)
+  ⎿  Added 1 line, removed 1 line
+      145    - `--border N`：排除影像四邊各 N 像素（檢查卷積邊界效應），
+           輸出檔名加 `_border<N>`。
+      146    - **AUSE** 越小越好；**AURG** > 0 代表依不確定度剔除像素優於
+           隨機剔除。
+      147    - **Sky AUROC**：天空像素的不確定度是否高於非天空（0.5 = 無
+           法區分），用於評估不確定度能否在推論時取代 sky mask。
+      148 -- 已知限制：目前預測的不確定度絕對值明顯偏大（排序有意義但未校
+          -準），用於下游 $e^{-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做
+          -校準。                                                        
+      148 +- 已知限制：不確定度尚未校準。完整訓練（2,000 張、5 epochs）後
+          +非天空像素的中位數合理（total 變異數 ≈ 1.35），但有極端長尾（ 
+          +少數像素 $\alpha \to 1$，平均值達 $10^6$ 量級），用於下游 $e^{
+          +-\sigma^2/\tau}$ 加權時需調整 $\tau$ 或另做校準。             
+      149 
+      150  ---
+      151 
+
+● NIG 的程式碼已經在 nig branch 上 commit 成兩個 commit：4a55be9 是 NIG
+  本體，a6fdf3e 是 baseline 腳本的防呆檢查。之後要求的三項修改也都做完了，並用你
+  訓練好的模型重跑過評估，不過這三項修改還沒 commit。
+
+  1. 相對不確定度：AbsRel 的評估現在公平了
+
+  ┌─────────────────┬───────────────┬───────────────┬─────────────┬─────────┐
+  │    不確定度     │ AUSE (AbsRel) │ AURG (AbsRel) │ AURG (RMSE) │  Sky    │
+  │                 │       ↓       │       ↑       │      ↑      │  AUROC  │
+  ├─────────────────┼───────────────┼───────────────┼─────────────┼─────────┤
+  │ total（絕對）   │     0.196     │    −0.025     │    3.486    │  0.943  │
+  ├─────────────────┼───────────────┼───────────────┼─────────────┼─────────┤
+  │ relative（σ/γ） │     0.104     │    +0.067     │    2.616    │  0.917  │
+  └─────────────────┴───────────────┴───────────────┴─────────────┴─────────┘
+
+  - 改用 relative 之後，AbsRel 的 AUSE 減半，AURG
+    也從負值變成正值。這證實了先前的推測：AURG
+    是負的，是因為絕對不確定度會隨距離變大，不是模型本身的問題。
+  - 兩種不確定度各有適合的用途：絕對的適合 RMSE
+    和下游建圖（建圖時要的是誤差有幾格），相對的適合
+    AbsRel。報告裡可以兩個都列。
+  - relative 跟絕對誤差的 Spearman 只有 0.17，這是正常的，因為它對應的是相對誤差
+    。如果報告要放這個數字，記得說明原因。
+
+  2. Log 色階
+
+  已經更新 outputs/eval_nig_skymask_uncertainty.png。現在可以清楚看到：
+  - 天空區域的不確定度很高。
+  - 樹葉和地形的交界、柱子邊緣的不確定度也很高。
+  - 第 3 張圖的不確定度隨距離平滑增加。
+
+  這張圖可以直接放進報告。
+
+  3. 邊界效應：視覺上明顯，但對指標幾乎沒影響
+
+  ┌───────────────────────┬────────────┬──────────────────────────┐
+  │                       │ 不排除邊界 │ 排除 8 px（約 12% 像素） │
+  ├───────────────────────┼────────────┼──────────────────────────┤
+  │ AbsRel                │   0.274    │          0.266           │
+  ├───────────────────────┼────────────┼──────────────────────────┤
+  │ NLL                   │   1.752    │          1.772           │
+  ├───────────────────────┼────────────┼──────────────────────────┤
+  │ Spearman（epistemic） │   0.700    │          0.699           │
+  ├───────────────────────┼────────────┼──────────────────────────┤
+  │ AURG（RMSE，total）   │   3.486    │          3.466           │
+  ├───────────────────────┼────────────┼──────────────────────────┤
+  │ Sky AUROC（total）    │   0.943    │          0.940           │
+  └───────────────────────┴────────────┴──────────────────────────┘
+
+  圖上邊緣那圈亮邊看起來很嚴重，但其實只有很窄的幾個像素，所以評估時不需要特別排
+  除。不過下游建圖要注意：邊緣像素的不確定度極大，經過 e^{−σ²/τ}
+  加權後權重會接近 0，等於自動被忽略，而這個結果剛好是合理的。
+
+  目前狀態
+
+  - eval_evidential.py 和 README.md 已經修改，還沒 commit。README 也更新了「已知
+    限制」：完整訓練後不確定度的中位數已經合理，剩下的問題是極端的長尾。
+  - 新產生的輸出檔案：
+    - outputs/eval_nig_skymask_*：已覆蓋。原本三種不確定度的數字跟之前完全一樣，
+      只是多了 relative，圖換成 log 色階。
+    - outputs/eval_nig_skymask_border8_*：新增。
+
+  要我把這次的修改 commit，再一起 push nig 嗎？
+
+> <ide_opened_file>The user opened the file
+  c:\專案\DL_Course\outputs\eval_nig_skymask_border8_uncertainty.png in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+  ⎿  [Image #1]
+
+> 可以跟我解釋每一個圖嗎
+
+∷ Interrupted · What should Claude do instead?
+
+> <ide_opened_file>The user opened the file
+  c:\專案\DL_Course\outputs\eval_baseline_skymask_metrics.json in the IDE. This
+  may or may not be related to the current task.</ide_opened_file>
+
+> 繼續  抱歉w
+
+● 這張圖有 4 列、6 欄：每一列是一張驗證圖，每一欄是一種資訊。先說明各欄的意思，
+  再逐列講圖裡發生了什麼。
+
+  各欄的意思
+
+  ┌───────────┬────────────────────────┬─────────────────────────────────────┐
+  │    欄     │          內容          │               怎麼看                │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ RGB       │ 模型的輸入畫面         │ 原圖 854×480 被縮成                 │
+  │           │                        │ 256×256，所以水平方向看起來有點擠   │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ GT Depth  │ 真實深度（單位：方塊） │ 越暗越近，越亮越遠；最亮的黃色（約  │
+  │           │                        │ 90）是天空                          │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ Pred      │ 模型預測的深度         │ 色階跟 GT 相同，可以直接對照        │
+  │ Depth (γ) │                        │                                     │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ Abs Error │ |預測 − 真實|          │ 越亮誤差越大；白色是天空，被排除、  │
+  │           │                        │ 不計算誤差                          │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ Aleatoric │ 資料本身的不確定度     │ 來自場景本身的模糊性，例如物體邊緣  │
+  │  std      │ √(β/(α−1))             │ 、太遠看不清，加再多資料也降不下來  │
+  ├───────────┼────────────────────────┼─────────────────────────────────────┤
+  │ Epistemic │ 模型知識不足的不確定度 │ 模型沒學過、沒把握的地方，加更多訓  │
+  │  std      │  √(β/(ν(α−1)))         │ 練資料可以降低                      │
+  └───────────┴────────────────────────┴─────────────────────────────────────┘
+
+  看圖時有兩點要注意：
+  - 後兩欄是 log 色階：每往上一格刻度就是 10 倍。紫色大約是 1 格的誤差，黃色是
+    1,000～10,000 格。
+  - 每一列的色階都不一樣。例如第 4 列的 GT 只到 4，不確定度也只到
+    10²。不要直接拿不同列的顏色互相比較。
+
+  逐列說明
+
+  第 1 列：河邊的泥土懸崖
+  - 左邊的懸崖和水面都很近，預測得很準，誤差幾乎是黑的。
+  - 右上方是遠處的山坡，預測值偏小，誤差達到 30～50。
+  - 不確定度：懸崖和水面很低（紫色）。右上方的遠景和天空偏高。懸崖邊緣有一條很亮
+    的直線，那是深度的斷層：近處的懸崖緊貼著遠處的背景，邊界上的像素到底算近還是
+    遠本來就說不清楚，所以模型在這裡最沒把握。
+
+  第 2 列：沙地峽谷，頭上有一棵樹
+  - GT
+    裡的樹葉是黑白交錯的，因為樹葉的縫隙可以看到天空。這就是之前分析提到的「34%
+    的天空像素上方還有東西」。
+  - 預測裡樹葉被糊成一整團，模型分辨不出這些細小的縫隙。
+  - 不確定度最高的地方，正是樹葉和天空的交界，以及右邊甘蔗的邊緣，也就是模型最難
+    分辨的區域。
+
+  第 3 列：海灘和海面，開闊的視野
+  - 上半部全部是天空。天空沒有參與訓練，但模型仍把它預測成 50～80
+    的「很遠」。這呼應了之前觀察到的現象：模型大多把天空預測成遠處。
+  - 誤差主要出現在地平線附近，而且越遠越大，最多約 40。
+  - 不確定度隨距離平滑增加：近處的沙灘偏低，地平線和天空偏高，這是合理的表現。
+  - 外圍那一圈亮框就是邊界效應。要注意：--border 8
+    只把邊界排除在指標計算外，圖仍然畫出完整的畫面，所以這張 border8
+    的圖跟原本那張看起來一樣。
+
+  第 4 列：室內的石磚房間，有熔爐
+  - 整個場景都很近（0～4 格），大部分預測得很好。
+  - 熔爐的兩個開口：GT 很近，但模型預測得很遠（亮黃色），誤差大約
+    5。開口是黑色的洞，從畫面上看起來像通往遠處。
+  - 不確定度也剛好把這兩個開口標出來，代表模型「知道自己不知道」。這是報告裡最好
+    的定性範例。
+
+  整理成報告的重點
+
+  1. 不確定度集中在三種地方：深度斷層的邊緣、遠處、天空。這些都是單眼深度估計本
+     來就最難的地方。
+  2. 不確定度能抓到錯誤：第 4 列的熔爐，誤差大的地方，不確定度也高。
+  3. 天空有很高的 epistemic 不確定度：第 2、3
+     列都看得到，所以推論時可以用不確定度把天空過濾掉，這呼應了 sky mask
+     留下的那個限制。
+  4. 一個可以誠實寫出來的限制：你可能已經注意到，aleatoric 和 epistemic
+     兩欄幾乎長得一樣。這是因為在 NIG 模型裡，兩者只差一個 1/ν
+     的倍數，而這次模型學到的 ν 在整張圖上變化不大（中位數約
+     1.5），所以兩張圖的分布幾乎相同。這是 Evidential regression
+     文獻中常被提到的問題：兩種不確定度很難真正分開。報告裡不要宣稱「成功分離了
+     資料不確定度與模型不確定度」。之後的 MC Dropout 對照組，正好可以提供另一種
+     epistemic 不確定度來比較。
+
+  另外，eval_evidential.py 和 README 的修改還沒 commit，要的話跟我說一聲。
+
+> <ide_opened_file>The user opened the file
+  c:\專案\DL_Course\outputs\eval_nig_skymask_border8_uncertainty.png in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+  ⎿  [Image #2]
+
+> 為甚麼有skymask後反而pred depth天空變暗
+
+● 你看的這張 eval_baseline_error.png 是舊 baseline 的結果（沒有 sky
+  mask）。之前分析過，它在天空像素上的預測中位數約 88，很接近 GT 的 90.56。加了
+  sky mask 的模型（metric 頭和 NIG）在天空上的預測就低很多：metric
+  頭在天空的平均誤差有 37 格，也就是大多只預測到 50 左右。
+
+  為什麼會變暗
+
+  因為訓練時根本沒有人告訴模型「天空很遠」。
+
+  - 舊 baseline：天空像素也算在 loss 裡，目標值是
+    90.56。模型學到「藍色、在畫面上方的區域 = 90」，所以天空被預測得很亮。
+  - 加上 sky mask 之後：天空像素完全不進 loss。模型在這些地方輸出什麼都不會被懲
+    罰，所以那裡的值只是網路「順便」算出來的，主要受兩個因素影響：
+    a. 跟著周圍的物體走：卷積網路看的是一整塊區域，輸出最後還經過上採樣，所以天
+       空的預測會被旁邊的東西拉過去。第 2 列的樹葉很近，天空就被預測得暗；第 3
+       列旁邊是遠處的地平線，天空就比較亮（50～80）。
+    b. 偏向訓練資料裡常見的深度：非天空的像素有 78% 在 10
+       格以內，模型在沒把握時，傾向往小的數值猜。
+
+  所以這不是 bug，是預期中的行為，也就是之前第 4
+  點講的那個限制：排除天空之後，模型在天空上的輸出沒有約束。
+
+  這會造成問題嗎？
+
+  - 對指標沒影響：評估時天空本來就排除了。
+  - 對下游建圖有影響：如果天空被預測成 20 格，就可能被當成一面不存在的牆。好在
+    NIG 在天空上的不確定度非常高（AUROC 0.94），在建圖時用 e^{−σ²/τ} 加權，或直
+    接設不確定度的門檻，就能把天空過濾掉。這也是報告裡回應這個限制最好的論點。
+
+  如果你希望天空的預測也是「遠」
+
+  要分清楚：sky mask 其實有兩個用途，可以分開決定：
+
+  ┌──────┬──────────────────────────┬────────────────────────┐
+  │      │      評估時排除天空      │     訓練時排除天空     │
+  ├──────┼──────────────────────────┼────────────────────────┤
+  │ 目的 │ 讓指標誠實，避免天空灌水 │ 讓模型專心學真正的地形 │
+  ├──────┼──────────────────────────┼────────────────────────┤
+  │ 建議 │ 一定要保留               │ 可以選擇               │
+  └──────┴──────────────────────────┴────────────────────────┘
+
+  如果希望模型在天空上也輸出「遠」，可以讓天空在訓練時保留、在評估時排除，例如：
+  - 天空用比較小的權重留在 loss 裡，目標值設成 far plane。
+  - 或是額外加一個 sky 輸出通道，專門判斷哪裡是天空。
+
+  不過這兩種都會改到訓練方式。我建議先維持現在的做法，用不確定度處理天空；如果負
+  責建圖的組員實際用下去發現不夠，再考慮改。
+
+
+> 可以幫我總結一下這邊做了甚麼嗎 從skymask開始
+
+● 下面是從 sky mask 到現在的整理，依時間順序。
+
+  1. Sky mask（sky branch，已 push）
+
+  發現：資料集裡的天空深度一律存成固定值
+  90.5625，也就是最遠的距離上限，約占有效像素的 9%。因為這個值還在 < 100
+  的有效範圍內，原本的程式把天空當成一般像素一起訓練、一起評估。
+
+  影響：天空很好預測（就是一個固定值），所以把「遠距離」的分數灌水了。Far 區間有
+  73% 的像素其實是天空。排除天空後，舊 baseline 的真實表現是：AbsRel 0.854 →
+  0.926，δ1 0.338 → 0.289。
+
+  做法：新增 depth_masks.py。訓練時預設排除天空；評估時以「不含天空」為主要指標
+  ，另外附上舊定義和「只算天空」兩組數字，方便對照。
+
+  2. 換模型頭（sky branch，已 push）
+
+  發現：舊程式想把最後一層換掉，但判斷條件寫錯，實際上從來沒有換成功。模型一直保
+  留原本預測 disparity 的頭，結尾還有一層 ReLU。只加 sky mask 的那次訓練，99.8%
+  的像素輸出都卡在 0，模型直接崩潰。
+
+  做法：新增 midas_model.py，把最後一層重新初始化、拿掉 ReLU，這一層用 10
+  倍的學習率。checkpoint 會記錄用的是哪種頭，舊的 .pt 檔仍然可以讀。
+
+  結果（不含天空）：
+
+  ┌─────────────────┬────────┬───────┬──────┐
+  │                 │ AbsRel │  δ1   │ MAE  │
+  ├─────────────────┼────────┼───────┼──────┤
+  │ 舊 baseline     │ 0.926  │ 0.289 │ 3.75 │
+  ├─────────────────┼────────┼───────┼──────┤
+  │ 新頭 + sky mask │ 0.348  │ 0.582 │ 2.00 │
+  └─────────────────┴────────┴───────┴──────┘
+
+  3. NIG 不確定度（nig branch，3 個 commit 都還沒 push）
+
+  做法：
+  - 模型頭改成輸出 4 個通道 (γ, ν, α, β)。Loss 是 Evidential NLL + regularizer +
+    γ 的 L1。
+  - 只用純 NLL 時，不確定度的排序幾乎沒有意義；加上 L1
+    之後，深度和不確定度都比較好。
+  - 新增 train_evidential.py 和 eval_evidential.py。
+
+  深度：整體 AbsRel 0.348 → 0.274，近距離明顯變好；中、遠距離比 metric
+  頭差，因為 NLL 會降低高變異數像素的權重。
+
+  不確定度品質：
+  - 不確定度跟實際誤差的排序很一致（Spearman ≈ 0.70）。
+  - 移除最不確定的 20% 像素後，RMSE 從 5.1 降到 2.0。
+  - 天空偵測的 AUROC 約 0.94，代表推論時可以用不確定度把天空篩掉。
+  - 視覺化圖上，不確定度集中在物體邊緣、遠處和天空；熔爐開口那個例子，誤差最大的
+    地方不確定度也最高。
+
+  後續修正：
+  - 新增相對不確定度 σ/γ，AbsRel 的 sparsification 從輸給隨機變成贏過隨機。
+  - 圖改用 log 色階。
+  - 新增 --border 參數。驗證後確認畫面邊緣那圈亮框對指標幾乎沒有影響。
+
+  限制：
+  - aleatoric 和 epistemic 兩張圖幾乎長得一樣，因為兩者只差一個 1/ν
+    的倍數，所以報告不能宣稱「成功分開兩種不確定度」。
+  - 不確定度還沒有校準：中位數合理，但有極端的長尾。
+
+  4. 建圖（occupancy branch，還沒 commit）
+
+  做法：
+  - 把深度轉成 3D 點，再投影成俯視的格子地圖：前方 20 格、左右各 10 格，每格 1
+    個方塊。
+  - 用 GT 深度建出的地圖當作標準答案。
+  - 資料集沒有附相機參數：用平面擬合判斷深度是 planar；FOV 假設為 70°，用 60° 和
+    80° 也驗證過；俯仰角則從 GT 深度估計。
+
+  結果是負面的：
+
+  ┌────────────────────┬───────┐
+  │                    │  F1   │
+  ├────────────────────┼───────┤
+  │ Baseline           │ 0.735 │
+  ├────────────────────┼───────┤
+  │ NIG 不加權         │ 0.690 │
+  ├────────────────────┼───────┤
+  │ NIG 用不確定度加權 │ 0.655 │
+  └────────────────────┴───────┘
+
+  原因：
+  - 地圖上大部分的錯誤是平坦地面的高度算偏，被誤判成障礙物。模型在這些地方很有把
+    握，不確定度很低。
+  - 不確定度最高的地方，反而是真正障礙物的輪廓，所以加權會先刪掉真的障礙物。
+
+  目前狀態和待決定的事
+
+  ┌───────────┬────────────────────────────┐
+  │  branch   │            狀態            │
+  ├───────────┼────────────────────────────┤
+  │ sky       │ 已 push（sky mask + 換頭） │
+  ├───────────┼────────────────────────────┤
+  │ nig       │ 3 個 commit，還沒 push     │
+  ├───────────┼────────────────────────────┤
+  │ occupancy │ 有修改，還沒 commit        │
+  └───────────┴────────────────────────────┘
+
+  要你決定：建圖接下來要走哪個方向？
+  1. 照實寫成負面結果。
+  2. 改把不確定的格子標成「未知」，重新評估。
+  3. 先修地面高度的誤差，再重新比較。
+
+  報告要寫明的事：
+  - 所有數字都來自 2,000 張子集的驗證集，每個設定只跑一次，也沒有獨立的 test
+    set。
+  - FOV 和深度類型是推論出來的，不是資料集提供的。
+
+  還沒做：MC Dropout 對照組、不確定度校準、ImageNet 輸入標準化、改用全部 12,000
+  張資料。
